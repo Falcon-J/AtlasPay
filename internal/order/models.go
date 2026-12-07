@@ -22,7 +22,7 @@ type Order struct {
 	ID         string      `json:"id" db:"id"`
 	UserID     string      `json:"user_id" db:"user_id"`
 	Status     OrderStatus `json:"status" db:"status"`
-	TotalPrice float64     `json:"total_price" db:"total_price"`
+	TotalCents int64       `json:"total_cents" db:"total_cents"`
 	Currency   string      `json:"currency" db:"currency"`
 	Items      []OrderItem `json:"items" db:"-"`
 	CreatedAt  time.Time   `json:"created_at" db:"created_at"`
@@ -31,13 +31,13 @@ type Order struct {
 
 // OrderItem represents an item in an order
 type OrderItem struct {
-	ID         string  `json:"id" db:"id"`
-	OrderID    string  `json:"order_id" db:"order_id"`
-	SKU        string  `json:"sku" db:"sku"`
-	Name       string  `json:"name" db:"name"`
-	Quantity   int     `json:"quantity" db:"quantity"`
-	UnitPrice  float64 `json:"unit_price" db:"unit_price"`
-	TotalPrice float64 `json:"total_price" db:"total_price"`
+	ID             string `json:"id" db:"id"`
+	OrderID        string `json:"order_id" db:"order_id"`
+	SKU            string `json:"sku" db:"sku"`
+	Name           string `json:"name" db:"name"`
+	Quantity       int    `json:"quantity" db:"quantity"`
+	UnitPriceCents int64  `json:"unit_price_cents" db:"unit_price_cents"`
+	TotalCents     int64  `json:"total_cents" db:"total_cents"`
 }
 
 // CreateOrderRequest represents order creation request
@@ -97,11 +97,13 @@ func (o *Order) CanTransitionTo(newStatus OrderStatus) bool {
 	return false
 }
 
-// CalculateTotal calculates the total price of the order
+// CalculateTotal recomputes every line total and the order total in integer
+// minor units, so totals are exact and never drift through float rounding.
 func (o *Order) CalculateTotal() {
-	var total float64
-	for _, item := range o.Items {
-		total += item.TotalPrice
+	var total int64
+	for i := range o.Items {
+		o.Items[i].TotalCents = o.Items[i].UnitPriceCents * int64(o.Items[i].Quantity)
+		total += o.Items[i].TotalCents
 	}
-	o.TotalPrice = total
+	o.TotalCents = total
 }

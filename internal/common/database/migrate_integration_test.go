@@ -54,7 +54,7 @@ func TestApplyMigrationsIsIdempotentAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"001_initial.sql", "002_dlq_publication_state.sql"}
+	want := []string{"001_initial.sql", "002_dlq_publication_state.sql", "003_money_minor_units.sql"}
 	if len(versions) != len(want) {
 		t.Fatalf("applied migrations = %v, want %v", versions, want)
 	}

@@ -50,7 +50,7 @@ type fakePaymentService struct {
 	err error
 }
 
-func (f *fakePaymentService) ProcessPayment(ctx context.Context, orderID, userID string, amount float64, currency, method, idempotencyKey string) error {
+func (f *fakePaymentService) ProcessPayment(ctx context.Context, orderID, userID string, amountCents int64, currency, method, idempotencyKey string) error {
 	return f.err
 }
 
@@ -64,7 +64,7 @@ func TestOrderPlacementSagaHappyPath(t *testing.T) {
 		OrderID:        "order-1",
 		UserID:         "user-1",
 		Items:          []OrderItem{{SKU: "LAPTOP-001", Quantity: 1}},
-		TotalAmount:    99.99,
+		AmountCents:    9999,
 		Currency:       "USD",
 		PaymentMethod:  "demo_card",
 		IdempotencyKey: "SAGA-order-1",
@@ -92,7 +92,7 @@ func TestOrderPlacementSagaPaymentFailureCompensates(t *testing.T) {
 		OrderID:        "order-2",
 		UserID:         "user-1",
 		Items:          []OrderItem{{SKU: "FAIL-PAYMENT-001", Quantity: 1}},
-		TotalAmount:    19.99,
+		AmountCents:    9999,
 		Currency:       "USD",
 		PaymentMethod:  "demo_card",
 		IdempotencyKey: "FAIL-order-2",

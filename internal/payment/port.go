@@ -6,7 +6,7 @@ import "context"
 // LocalService and Client are the two supported adapters at this seam.
 type Port interface {
 	ProcessPaymentV2(ctx context.Context, userID string, req *CreatePaymentRequest) (*Payment, error)
-	ProcessPayment(ctx context.Context, orderID, userID string, amount float64, currency, method, idempotencyKey string) error
+	ProcessPayment(ctx context.Context, orderID, userID string, amountCents int64, currency, method, idempotencyKey string) error
 	GetPayment(ctx context.Context, id string) (*Payment, error)
 	RefundPayment(ctx context.Context, id string, reason string) (*Payment, error)
 }

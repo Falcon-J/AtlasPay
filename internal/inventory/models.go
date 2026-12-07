@@ -6,16 +6,16 @@ import (
 
 // InventoryItem represents stock for a product
 type InventoryItem struct {
-	ID          string    `json:"id" db:"id"`
-	SKU         string    `json:"sku" db:"sku"`
-	Name        string    `json:"name" db:"name"`
-	Description string    `json:"description" db:"description"`
-	Quantity    int       `json:"quantity" db:"quantity"`
-	ReservedQty int       `json:"reserved_qty" db:"reserved_qty"`
-	UnitPrice   float64   `json:"unit_price" db:"unit_price"`
-	Version     int       `json:"version" db:"version"` // For optimistic locking
-	CreatedAt   time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
+	ID             string    `json:"id" db:"id"`
+	SKU            string    `json:"sku" db:"sku"`
+	Name           string    `json:"name" db:"name"`
+	Description    string    `json:"description" db:"description"`
+	Quantity       int       `json:"quantity" db:"quantity"`
+	ReservedQty    int       `json:"reserved_qty" db:"reserved_qty"`
+	UnitPriceCents int64     `json:"unit_price_cents" db:"unit_price_cents"`
+	Version        int       `json:"version" db:"version"` // For optimistic locking
+	CreatedAt      time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at" db:"updated_at"`
 }
 
 // AvailableQuantity returns the available (non-reserved) quantity

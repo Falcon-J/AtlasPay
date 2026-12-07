@@ -37,7 +37,7 @@ func NewInternalHandler(service *Service, token string) chi.Router {
 	r.Post("/internal/v1/payments/process", func(w http.ResponseWriter, r *http.Request) {
 		var req internalProcessRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == "" ||
-			req.OrderID == "" || req.Amount <= 0 || req.Currency == "" ||
+			req.OrderID == "" || req.AmountCents <= 0 || req.Currency == "" ||
 			req.PaymentMethod == "" || req.IdempotencyKey == "" {
 			apperrors.WriteError(w, apperrors.ErrBadRequest.WithDetails("user_id and payment fields are required"))
 			return

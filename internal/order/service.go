@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -12,14 +13,22 @@ import (
 	"github.com/atlaspay/platform/internal/common/logger"
 	"github.com/atlaspay/platform/internal/common/metrics"
 	"github.com/atlaspay/platform/internal/common/saga"
+	"github.com/atlaspay/platform/internal/inventory"
 	"github.com/atlaspay/platform/pkg/events"
 	"github.com/google/uuid"
 )
 
+// InventoryPort is what checkout needs from inventory: saga stock operations
+// plus catalog lookups for server-side pricing.
+type InventoryPort interface {
+	saga.InventoryService
+	GetItem(ctx context.Context, sku string) (*inventory.InventoryItem, error)
+}
+
 // Service handles order business logic
 type Service struct {
 	repo         *Repository
-	inventorySvc saga.InventoryService
+	inventorySvc InventoryPort
 	paymentSvc   saga.PaymentService
 	orchestrator *saga.Orchestrator
 	producer     *kafka.Producer
@@ -27,7 +36,7 @@ type Service struct {
 }
 
 // NewServiceWithKafka creates a new order service with optional Kafka order processing.
-func NewServiceWithKafka(repo *Repository, inventorySvc saga.InventoryService, paymentSvc saga.PaymentService, producer *kafka.Producer, kafkaEnabled bool) *Service {
+func NewServiceWithKafka(repo *Repository, inventorySvc InventoryPort, paymentSvc saga.PaymentService, producer *kafka.Producer, kafkaEnabled bool) *Service {
 	return &Service{
 		repo:         repo,
 		inventorySvc: inventorySvc,
@@ -48,15 +57,30 @@ func (s *Service) CreateOrder(ctx context.Context, userID string, req *CreateOrd
 		Items:    make([]OrderItem, len(req.Items)),
 	}
 
-	// For demo, we'll use mock prices - in production, fetch from inventory service
+	// Price every line from the inventory catalog. Client-supplied prices are
+	// never trusted; the total charged is derived from server-side data only.
 	for i, item := range req.Items {
-		order.Items[i] = OrderItem{
-			SKU:       item.SKU,
-			Name:      "Product " + item.SKU, // Mock name
-			Quantity:  item.Quantity,
-			UnitPrice: 99.99, // Mock price - would come from inventory service
+		if item.Quantity < 1 {
+			return nil, errors.ErrBadRequest.WithDetails("quantity must be at least 1")
 		}
-		order.Items[i].TotalPrice = order.Items[i].UnitPrice * float64(order.Items[i].Quantity)
+		catalogItem, err := s.inventorySvc.GetItem(ctx, item.SKU)
+		if err != nil {
+			var appErr *errors.AppError
+			if stderrors.As(err, &appErr) && appErr.Code == http.StatusNotFound {
+				return nil, errors.ErrBadRequest.WithDetails("unknown sku: " + item.SKU)
+			}
+			logger.Error(ctx).Err(err).Str("sku", item.SKU).Msg("failed to price order item")
+			return nil, errors.ErrServiceUnavailable.WithDetails("inventory pricing unavailable")
+		}
+		if catalogItem == nil {
+			return nil, errors.ErrBadRequest.WithDetails("unknown sku: " + item.SKU)
+		}
+		order.Items[i] = OrderItem{
+			SKU:            item.SKU,
+			Name:           catalogItem.Name,
+			Quantity:       item.Quantity,
+			UnitPriceCents: catalogItem.UnitPriceCents,
+		}
 	}
 
 	order.CalculateTotal()
@@ -78,19 +102,19 @@ func (s *Service) CreateOrder(ctx context.Context, userID string, req *CreateOrd
 	logger.Info(ctx).
 		Str("order_id", order.ID).
 		Str("user_id", userID).
-		Float64("total", order.TotalPrice).
+		Int64("total_cents", order.TotalCents).
 		Bool("kafka_enabled", s.kafkaEnabled).
 		Msg("order created")
 
 	if s.kafkaEnabled {
-		metrics.RecordOrder("created", order.TotalPrice)
+		metrics.RecordOrder("created", float64(order.TotalCents)/100)
 		return order, nil
 	}
 
 	// Trigger Saga in background
 	go s.executeOrderSaga(context.Background(), order)
 
-	metrics.RecordOrder("created", order.TotalPrice)
+	metrics.RecordOrder("created", float64(order.TotalCents)/100)
 	return order, nil
 }
 
@@ -98,10 +122,10 @@ func (s *Service) newOrderCreatedEvent(order *Order) (*events.Event, error) {
 	items := make([]events.OrderItem, len(order.Items))
 	for i, item := range order.Items {
 		items[i] = events.OrderItem{
-			SKU:       item.SKU,
-			Name:      item.Name,
-			Quantity:  item.Quantity,
-			UnitPrice: item.UnitPrice,
+			SKU:            item.SKU,
+			Name:           item.Name,
+			Quantity:       item.Quantity,
+			UnitPriceCents: item.UnitPriceCents,
 		}
 	}
 
@@ -109,7 +133,7 @@ func (s *Service) newOrderCreatedEvent(order *Order) (*events.Event, error) {
 		OrderID:    order.ID,
 		UserID:     order.UserID,
 		Items:      items,
-		TotalPrice: order.TotalPrice,
+		TotalCents: order.TotalCents,
 		Currency:   order.Currency,
 	})
 }
@@ -217,7 +241,7 @@ func (s *Service) executeOrderSaga(ctx context.Context, order *Order) error {
 	sagaData := saga.OrderPlacementData{
 		OrderID:        order.ID,
 		UserID:         order.UserID,
-		TotalAmount:    order.TotalPrice,
+		AmountCents:    order.TotalCents,
 		Currency:       order.Currency,
 		PaymentMethod:  "demo_card",
 		IdempotencyKey: "SAGA-" + order.ID,
@@ -238,6 +262,10 @@ func (s *Service) executeOrderSaga(ctx context.Context, order *Order) error {
 		logger.Error(ctx).Err(err).Str("order_id", order.ID).Msg("saga execution failed")
 		if stderrors.Is(err, saga.ErrCompensated) {
 			return nil
+		}
+		if stderrors.Is(err, saga.ErrSuspended) {
+			// Leave the order pending; the Kafka retry/redelivery path resumes it.
+			return err
 		}
 		_ = s.FailOrder(ctx, order.ID)
 		return err

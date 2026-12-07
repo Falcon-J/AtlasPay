@@ -25,7 +25,7 @@ func TestClientProcessesPaymentThroughContract(t *testing.T) {
 	client := NewClient(server.URL, "test-token")
 	result, err := client.ProcessPaymentV2(t.Context(), "user-1", &CreatePaymentRequest{
 		OrderID:        "order-1",
-		Amount:         10,
+		AmountCents:    1000,
 		Currency:       "USD",
 		PaymentMethod:  "test-card",
 		IdempotencyKey: "idem-1",
@@ -51,7 +51,7 @@ func TestClientPreservesPaymentFailureResponse(t *testing.T) {
 	client := NewClient(server.URL, "test-token")
 	result, err := client.ProcessPaymentV2(t.Context(), "user-1", &CreatePaymentRequest{
 		OrderID:        "order-1",
-		Amount:         10,
+		AmountCents:    1000,
 		Currency:       "USD",
 		PaymentMethod:  "test-card",
 		IdempotencyKey: "idem-1",

@@ -595,7 +595,7 @@
             document.getElementById('checkout-button').disabled = backendOrderPending;
             document.getElementById('backend-result').hidden = false;
             document.getElementById('refresh-order-button').hidden = false;
-            document.getElementById('order-result').textContent = `Order ${order.id} · ${order.status} · ${order.currency} ${order.total_price} · Saga ${saga?.status || 'not started'}`;
+            document.getElementById('order-result').textContent = `Order ${order.id} · ${order.status} · ${order.currency} ${(order.total_cents / 100).toFixed(2)} · Saga ${saga?.status || 'not started'}`;
             const steps = document.getElementById('saga-steps');
             steps.replaceChildren();
             for (const step of saga?.step_logs || []) {

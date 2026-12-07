@@ -11,14 +11,36 @@ import (
 	"github.com/atlaspay/platform/internal/common/metrics"
 )
 
-// Service handles payment business logic
-type Service struct {
-	repo *Repository
+// Store is the persistence the payment service needs. *Repository is the
+// PostgreSQL implementation; tests use an in-memory fake.
+type Store interface {
+	CreateIfAbsent(ctx context.Context, payment *Payment) (bool, error)
+	GetByID(ctx context.Context, id string) (*Payment, error)
+	GetByIdempotencyKey(ctx context.Context, key string) (*Payment, error)
+	Transition(ctx context.Context, id string, from, to PaymentStatus, failureReason string) (bool, error)
 }
 
-// NewService creates a new payment service
-func NewService(repo *Repository) *Service {
-	return &Service{repo: repo}
+// Gateway charges a payment with an external processor. Implementations must
+// be idempotent on Payment.IdempotencyKey (as Stripe, Adyen and others are),
+// because a payment left in "processing" by a crash is charged again on replay.
+type Gateway interface {
+	Charge(ctx context.Context, payment *Payment) (approved bool, declineReason string, err error)
+}
+
+// Service handles payment business logic
+type Service struct {
+	repo    Store
+	gateway Gateway
+}
+
+// NewService creates a payment service backed by the simulated gateway.
+func NewService(repo Store) *Service {
+	return NewServiceWithGateway(repo, SimulatedGateway{Latency: 100 * time.Millisecond})
+}
+
+// NewServiceWithGateway creates a payment service with an explicit gateway.
+func NewServiceWithGateway(repo Store, gateway Gateway) *Service {
+	return &Service{repo: repo, gateway: gateway}
 }
 
 // ProcessPaymentV2 processes a payment with idempotency (for HTTP handlers)
@@ -26,12 +48,19 @@ func (s *Service) ProcessPaymentV2(ctx context.Context, userID string, req *Crea
 	return s.processPaymentInternal(ctx, userID, req)
 }
 
+// processPaymentInternal is safe to call any number of times with the same
+// idempotency key. The unique key is the concurrency boundary; the returned
+// error always reflects the payment's real outcome, including on replay:
+//
+//   - completed  -> payment, nil
+//   - failed     -> payment, ErrPaymentFailed
+//   - processing -> a previous attempt crashed or is in flight; resume it
+//   - refunded   -> ErrConflict (a refunded payment must not confirm an order)
 func (s *Service) processPaymentInternal(ctx context.Context, userID string, req *CreatePaymentRequest) (*Payment, error) {
-	// Create payment record
 	payment := &Payment{
 		OrderID:        req.OrderID,
 		UserID:         userID,
-		Amount:         req.Amount,
+		AmountCents:    req.AmountCents,
 		Currency:       req.Currency,
 		PaymentMethod:  req.PaymentMethod,
 		IdempotencyKey: req.IdempotencyKey,
@@ -50,7 +79,7 @@ func (s *Service) processPaymentInternal(ctx context.Context, userID string, req
 			return nil, errors.ErrInternalServer.WithDetails("idempotent payment disappeared after conflict")
 		}
 		if existing.OrderID != req.OrderID || existing.UserID != userID ||
-			existing.Amount != req.Amount || existing.Currency != req.Currency ||
+			existing.AmountCents != req.AmountCents || existing.Currency != req.Currency ||
 			existing.PaymentMethod != req.PaymentMethod {
 			return nil, errors.ErrConflict.WithDetails("idempotency key is already used for another payment")
 		}
@@ -58,64 +87,91 @@ func (s *Service) processPaymentInternal(ctx context.Context, userID string, req
 		logger.Info(ctx).
 			Str("payment_id", existing.ID).
 			Str("idempotency_key", req.IdempotencyKey).
-			Msg("returning existing payment (idempotent request)")
-		return existing, nil
+			Str("status", string(existing.Status)).
+			Msg("idempotent payment replay")
+
+		if existing.Status != PaymentProcessing && existing.Status != PaymentPending {
+			return outcome(existing)
+		}
+		payment = existing
 	}
 
-	// Simulate payment processing (in production, call payment gateway)
-	startTime := time.Now()
-	success := s.simulatePaymentGateway(payment)
-	duration := time.Since(startTime)
+	return s.finalize(ctx, payment)
+}
 
-	if success {
-		if err := s.repo.UpdateStatus(ctx, payment.ID, PaymentCompleted, ""); err != nil {
+// finalize charges a processing payment and records the result with a
+// compare-and-set, so two concurrent replays cannot record different outcomes.
+func (s *Service) finalize(ctx context.Context, payment *Payment) (*Payment, error) {
+	startTime := time.Now()
+	approved, declineReason, err := s.gateway.Charge(ctx, payment)
+	duration := time.Since(startTime)
+	if err != nil {
+		// Outcome unknown: leave the payment in processing so a replay resumes it.
+		return nil, errors.ErrServiceUnavailable.WithDetails("payment gateway unavailable: " + err.Error())
+	}
+
+	to, reason := PaymentCompleted, ""
+	if !approved {
+		to, reason = PaymentFailed, declineReason
+	}
+	won, err := s.repo.Transition(ctx, payment.ID, payment.Status, to, reason)
+	if err != nil {
+		return nil, errors.ErrInternalServer.WithDetails(err.Error())
+	}
+	if !won {
+		// Another replay finalized it first; report what it recorded.
+		current, err := s.repo.GetByID(ctx, payment.ID)
+		if err != nil {
 			return nil, errors.ErrInternalServer.WithDetails(err.Error())
 		}
-		payment.Status = PaymentCompleted
+		if current == nil {
+			return nil, errors.ErrInternalServer.WithDetails("payment disappeared during finalize")
+		}
+		return outcome(current)
+	}
 
+	payment.Status = to
+	payment.FailureReason = reason
+	if approved {
 		logger.Info(ctx).
 			Str("payment_id", payment.ID).
 			Str("order_id", payment.OrderID).
-			Float64("amount", payment.Amount).
+			Int64("amount_cents", payment.AmountCents).
 			Msg("payment completed successfully")
-
 		metrics.RecordPayment("success", payment.PaymentMethod, duration)
 	} else {
-		failureReason := "Payment declined by processor"
-		if err := s.repo.UpdateStatus(ctx, payment.ID, PaymentFailed, failureReason); err != nil {
-			return nil, errors.ErrInternalServer.WithDetails(err.Error())
-		}
-		payment.Status = PaymentFailed
-		payment.FailureReason = failureReason
-
 		logger.Warn(ctx).
 			Str("payment_id", payment.ID).
 			Str("order_id", payment.OrderID).
-			Str("reason", failureReason).
+			Str("reason", reason).
 			Msg("payment failed")
-
 		metrics.RecordPayment("failed", payment.PaymentMethod, duration)
-		return payment, errors.ErrPaymentFailed.WithDetails(failureReason)
 	}
+	return outcome(payment)
+}
 
-	return payment, nil
+func outcome(p *Payment) (*Payment, error) {
+	switch p.Status {
+	case PaymentCompleted:
+		return p, nil
+	case PaymentFailed:
+		return p, errors.ErrPaymentFailed.WithDetails(p.FailureReason)
+	case PaymentRefunded:
+		return p, errors.ErrConflict.WithDetails("payment was already refunded")
+	default:
+		return p, errors.ErrServiceUnavailable.WithDetails("payment outcome not yet known")
+	}
 }
 
 // ProcessPayment satisfies the saga.PaymentService interface
-func (s *Service) ProcessPayment(ctx context.Context, orderID, userID string, amount float64, currency, method, idempotencyKey string) error {
-	req := &CreatePaymentRequest{
+func (s *Service) ProcessPayment(ctx context.Context, orderID, userID string, amountCents int64, currency, method, idempotencyKey string) error {
+	_, err := s.processPaymentInternal(ctx, userID, &CreatePaymentRequest{
 		OrderID:        orderID,
-		Amount:         amount,
+		AmountCents:    amountCents,
 		Currency:       currency,
 		PaymentMethod:  method,
 		IdempotencyKey: idempotencyKey,
-	}
-
-	// Override for demo failure sku
-	// In a real system, the SKU might be checked earlier or the payment service might be told to fail.
-	// We'll rely on the repo or simulator if we wanted, but let's keep it simple.
-
-	_, err := s.processPaymentInternal(ctx, userID, req)
+	})
 	return err
 }
 
@@ -131,51 +187,58 @@ func (s *Service) GetPayment(ctx context.Context, id string) (*Payment, error) {
 	return payment, nil
 }
 
-// RefundPayment processes a refund
+// RefundPayment refunds a completed payment exactly once. The status check
+// and the write are one conditional UPDATE, so concurrent refunds race safely:
+// one wins and the rest get a conflict.
 func (s *Service) RefundPayment(ctx context.Context, id string, reason string) (*Payment, error) {
 	payment, err := s.GetPayment(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-
 	if payment.Status != PaymentCompleted {
 		return nil, errors.ErrBadRequest.WithDetails("can only refund completed payments")
 	}
 
-	// Simulate refund processing
-	if err := s.repo.UpdateStatus(ctx, id, PaymentRefunded, reason); err != nil {
+	won, err := s.repo.Transition(ctx, id, PaymentCompleted, PaymentRefunded, reason)
+	if err != nil {
 		return nil, errors.ErrInternalServer.WithDetails(err.Error())
+	}
+	if !won {
+		return nil, errors.ErrConflict.WithDetails("payment was refunded or changed concurrently")
 	}
 
 	payment.Status = PaymentRefunded
+	payment.FailureReason = reason
 	logger.Info(ctx).
 		Str("payment_id", id).
 		Str("reason", reason).
 		Msg("payment refunded")
-
 	return payment, nil
 }
 
-// simulatePaymentGateway simulates a payment gateway response
-// In production, this would call Stripe, PayPal, etc.
-func (s *Service) simulatePaymentGateway(payment *Payment) bool {
-	// Simulate processing time
-	time.Sleep(100 * time.Millisecond)
+// SimulatedGateway stands in for a card processor. It is deterministic for
+// keys the demos and tests rely on: "FAIL" declines, "SAGA-"/"DEMO-" approve.
+type SimulatedGateway struct {
+	Latency time.Duration
+}
 
-	// Special case for demo failure SKU
-	// The frontend uses SKU 'FAIL-PAYMENT-001' to trigger failure.
-	// We'll check if the idempotency key contains 'FAIL' as a signal.
-	if strings.HasPrefix(payment.IdempotencyKey, "FAIL") {
-		return false
+// Charge implements Gateway.
+func (g SimulatedGateway) Charge(ctx context.Context, payment *Payment) (bool, string, error) {
+	select {
+	case <-ctx.Done():
+		return false, "", ctx.Err()
+	case <-time.After(g.Latency):
 	}
 
-	// Keep demos deterministic: saga and explicit demo requests succeed
-	// unless they intentionally use the FAIL prefix above.
-	if strings.HasPrefix(payment.IdempotencyKey, "SAGA-") ||
-		strings.HasPrefix(payment.IdempotencyKey, "DEMO-") {
-		return true
+	key := payment.IdempotencyKey
+	switch {
+	case strings.HasPrefix(key, "FAIL"):
+		return false, "Payment declined by processor", nil
+	case strings.HasPrefix(key, "SAGA-"), strings.HasPrefix(key, "DEMO-"):
+		return true, "", nil
 	}
-
-	// 95% success rate for general demo
-	return rand.Float32() < 0.95
+	if rand.Float32() < 0.95 {
+		return true, "", nil
+	}
+	return false, "Payment declined by processor", nil
 }

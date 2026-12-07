@@ -78,6 +78,12 @@ type Orchestrator struct {
 	sagas    map[string]*Saga
 	observer Observer
 	mu       sync.RWMutex
+
+	// TransientRetryBudget bounds how long one step is retried in-process
+	// when it fails with a transient error before the saga is suspended.
+	TransientRetryBudget time.Duration
+	// TransientRetryBaseDelay is the first backoff delay; it doubles per attempt.
+	TransientRetryBaseDelay time.Duration
 }
 
 // NewOrchestrator creates a new saga orchestrator
@@ -86,7 +92,43 @@ func NewOrchestrator(observers ...Observer) *Orchestrator {
 	if len(observers) > 0 {
 		observer = observers[0]
 	}
-	return &Orchestrator{sagas: make(map[string]*Saga), observer: observer}
+	return &Orchestrator{
+		sagas:                   make(map[string]*Saga),
+		observer:                observer,
+		TransientRetryBudget:    30 * time.Second,
+		TransientRetryBaseDelay: 200 * time.Millisecond,
+	}
+}
+
+// runStep executes one step, retrying transient failures with capped
+// exponential backoff until the retry budget or the context runs out.
+func (o *Orchestrator) runStep(ctx context.Context, saga *Saga, step Step) error {
+	deadline := time.Now().Add(o.TransientRetryBudget)
+	delay := o.TransientRetryBaseDelay
+	for attempt := 1; ; attempt++ {
+		err := step.Action(ctx, saga.Data)
+		if err == nil || !IsTransient(err) {
+			return err
+		}
+		if time.Now().Add(delay).After(deadline) {
+			return err
+		}
+		logger.Warn(ctx).
+			Err(err).
+			Str("saga_id", saga.ID).
+			Str("step", step.Name).
+			Int("attempt", attempt).
+			Dur("backoff", delay).
+			Msg("transient saga step failure, retrying")
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		if delay < 5*time.Second {
+			delay *= 2
+		}
+	}
 }
 
 func (o *Orchestrator) observe(ctx context.Context, saga *Saga) error {
@@ -145,9 +187,27 @@ func (o *Orchestrator) Execute(ctx context.Context, saga *Saga, initialData inte
 			Int("total_steps", len(saga.Steps)).
 			Msg("executing saga step")
 
-		err := step.Action(ctx, saga.Data)
+		err := o.runStep(ctx, saga, step)
 		now := time.Now()
 		saga.StepLogs[i].EndedAt = &now
+
+		if err != nil && IsTransient(err) {
+			// Unknown outcome: keep the saga running and let the caller
+			// redeliver it. Every step is idempotent, so a replay is safe.
+			saga.StepLogs[i].Status = StepFailed
+			saga.StepLogs[i].Error = err.Error()
+			saga.UpdatedAt = time.Now()
+			if obsErr := o.observe(ctx, saga); obsErr != nil {
+				return obsErr
+			}
+			logger.Warn(ctx).
+				Err(err).
+				Str("saga_id", saga.ID).
+				Str("step", step.Name).
+				Msg("saga suspended; awaiting redelivery instead of compensating")
+			metrics.RecordSaga(saga.Name, "suspended", time.Since(startedAt))
+			return fmt.Errorf("%w: step %s: %v", ErrSuspended, step.Name, err)
+		}
 
 		if err != nil {
 			saga.StepLogs[i].Status = StepFailed

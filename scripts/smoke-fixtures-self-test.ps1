@@ -35,7 +35,7 @@ function docker {
     $global:LASTEXITCODE = 0
     if ($args -contains 'psql') {
         if ($args[-1] -match 'row_to_json') {
-            return (@{ id=$script:paymentId; order_id=$script:orderId; user_id='fixture-user'; amount=99.99; currency='USD'; payment_method='demo_card'; idempotency_key='original-key'; status='completed' } | ConvertTo-Json -Compress)
+            return (@{ id=$script:paymentId; order_id=$script:orderId; user_id='fixture-user'; amount_cents=9999; currency='USD'; payment_method='demo_card'; idempotency_key='original-key'; status='completed' } | ConvertTo-Json -Compress)
         }
         return '1'
     }
@@ -43,7 +43,7 @@ function docker {
         throw 'Replay must authenticate inside payment container'
     }
     $body = @($input) -join '' | ConvertFrom-Json
-    if ($body.idempotency_key -ne 'original-key' -or $body.order_id -ne $script:orderId.ToString() -or $body.amount -ne 99.99) {
+    if ($body.idempotency_key -ne 'original-key' -or $body.order_id -ne $script:orderId.ToString() -or $body.amount_cents -ne 9999) {
         throw 'Replay must reuse the original saga payment contract'
     }
     $script:replayCalls++

@@ -20,7 +20,7 @@ type Payment struct {
 	ID             string        `json:"id" db:"id"`
 	OrderID        string        `json:"order_id" db:"order_id"`
 	UserID         string        `json:"user_id" db:"user_id"`
-	Amount         float64       `json:"amount" db:"amount"`
+	AmountCents    int64         `json:"amount_cents" db:"amount_cents"`
 	Currency       string        `json:"currency" db:"currency"`
 	Status         PaymentStatus `json:"status" db:"status"`
 	PaymentMethod  string        `json:"payment_method" db:"payment_method"`
@@ -32,11 +32,11 @@ type Payment struct {
 
 // CreatePaymentRequest represents payment creation request
 type CreatePaymentRequest struct {
-	OrderID        string  `json:"order_id" validate:"required"`
-	Amount         float64 `json:"amount" validate:"required,gt=0"`
-	Currency       string  `json:"currency" validate:"required"`
-	PaymentMethod  string  `json:"payment_method" validate:"required"`
-	IdempotencyKey string  `json:"idempotency_key" validate:"required"`
+	OrderID        string `json:"order_id" validate:"required"`
+	AmountCents    int64  `json:"amount_cents" validate:"required,gt=0"`
+	Currency       string `json:"currency" validate:"required"`
+	PaymentMethod  string `json:"payment_method" validate:"required"`
+	IdempotencyKey string `json:"idempotency_key" validate:"required"`
 }
 
 // RefundRequest represents refund request

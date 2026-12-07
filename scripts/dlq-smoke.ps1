@@ -42,7 +42,7 @@ Publish-Event @{
         order_id = $failedOrderId
         user_id = "dlq-proof"
         items = @()
-        total_price = 0
+        total_cents = 0
         currency = "USD"
     }
 }
