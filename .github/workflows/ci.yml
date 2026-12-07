@@ -234,8 +234,8 @@ jobs:
           test -n "$FAILED_ID"
 
           for ORDER_ID in "$SUCCESS_ID" "$FAILED_ID"; do
-            grep "$ORDER_ID" backend.log | grep -q 'event published'
-            grep "$ORDER_ID" backend.log | grep -q 'event processed'
+            grep -F "$ORDER_ID" backend.log | grep -F 'event published' > /dev/null
+            grep -F "$ORDER_ID" backend.log | grep -F 'event processed' > /dev/null
           done
 
       - name: Upload backend logs on failure
