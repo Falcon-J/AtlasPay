@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AtlasPay | Checkout Failure Lab</title>
+    <title>AtlasPay · Concurrency-safe checkout in Go</title>
+    <meta name="description" content="AtlasPay: a Go, Kafka and PostgreSQL checkout backend with idempotent payments, crash-safe sagas, and concurrency guarantees proven by tests.">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -238,9 +239,164 @@
             .node p { font-size: 0.75rem; }
             .controls { flex-direction: column; padding: 20px; }
         }
+        /* Showcase */
+        html { scroll-behavior: smooth; }
+        .sc-nav { position: sticky; top: 0; z-index: 10; display: flex; justify-content: space-between; align-items: center; padding: 14px 40px; background: rgba(5,5,5,0.85); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+        .sc-brand { color: var(--text); font-weight: 800; text-decoration: none; letter-spacing: -0.02em; }
+        .sc-links { display: flex; gap: 22px; flex-wrap: wrap; }
+        .sc-links a { color: var(--muted); text-decoration: none; font-size: 0.9rem; }
+        .sc-links a:hover, .sc-gh { color: var(--text) !important; }
+        .sc-hero { max-width: 1080px; margin: 0 auto; padding: 80px 40px 40px; }
+        .sc-eyebrow { color: var(--primary); font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; margin-bottom: 18px; }
+        .sc-hero h1 { font-size: clamp(2rem, 4.5vw, 3.4rem); line-height: 1.08; letter-spacing: -0.03em; max-width: 900px; }
+        .sc-lede { color: #bbb; font-size: 1.15rem; line-height: 1.6; max-width: 760px; margin-top: 22px; }
+        .sc-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-top: 44px; }
+        .sc-stats div { background: var(--surface); padding: 22px; }
+        .sc-stats b { display: block; font-size: 2rem; color: var(--success); font-family: 'JetBrains Mono', monospace; }
+        .sc-stats span { color: var(--muted); font-size: 0.88rem; line-height: 1.4; }
+        .sc-note { color: var(--muted); font-size: 0.8rem; margin-top: 12px; }
+        .sc-note a, .sc-sub a { color: var(--primary); }
+        .sc-section { max-width: 1080px; width: 100%; margin: 0 auto; padding: 56px 40px 8px; }
+        .sc-section h2 { font-size: 1.8rem; letter-spacing: -0.02em; margin-bottom: 10px; }
+        .sc-sub { color: var(--muted); line-height: 1.6; margin-bottom: 22px; }
+        .sc-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 22px; }
+        .sc-cards article, .sc-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px; }
+        .sc-cards h3 { font-size: 1rem; margin-bottom: 8px; }
+        .sc-cards p, .sc-panel-head p { color: #aaa; font-size: 0.9rem; line-height: 1.55; }
+        code { font-family: 'JetBrains Mono', monospace; font-size: 0.82em; color: #9cdcfe; }
+        .sc-panel { margin-bottom: 18px; }
+        .sc-panel-head { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 18px; }
+        .sc-panel-head h3 { font-size: 1.05rem; margin-bottom: 6px; }
+        .sc-panel button { background: var(--primary); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; white-space: nowrap; font-family: inherit; }
+        .sc-panel button:hover { filter: brightness(1.15); }
+        .sc-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+        .sc-race { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .sc-race h4 { font-size: 0.85rem; color: var(--muted); margin-bottom: 10px; font-weight: 500; }
+        .sc-dots { display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px; }
+        .sc-dots i { aspect-ratio: 1; border-radius: 3px; background: #222; transition: background 0.2s; }
+        .sc-dots i.charge { background: var(--danger); }
+        .sc-dots i.first { background: var(--success); }
+        .sc-dots i.replay { background: #1f4d36; }
+        .sc-result { margin-top: 10px; font-family: 'JetBrains Mono', monospace; font-size: 0.9rem; }
+        .sc-proof { color: var(--muted); font-size: 0.8rem; margin-top: 14px; }
+        .sc-timeline { list-style: none; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; min-height: 40px; }
+        .sc-timeline li { padding: 6px 0 6px 22px; position: relative; color: #ccc; animation: scIn 0.25s ease; }
+        .sc-timeline li::before { content: ''; position: absolute; left: 4px; top: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+        .sc-timeline li.ok::before { background: var(--success); } .sc-timeline li.bad::before { background: var(--danger); } .sc-timeline li.warn::before { background: var(--warning); } .sc-timeline li.info::before { background: var(--primary); }
+        .sc-timeline li.done { color: var(--success); font-weight: 700; }
+        @keyframes scIn { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
+        .sc-arch { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 22px 0; }
+        .sc-col { display: flex; flex-direction: column; gap: 10px; }
+        .sc-box { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; font-weight: 600; font-size: 0.92rem; }
+        .sc-box small { display: block; color: var(--muted); font-weight: 400; font-size: 0.75rem; margin-top: 3px; }
+        .sc-strong { border-color: var(--primary); } .sc-infra { border-style: dashed; }
+        .sc-arrow { color: var(--muted); font-size: 1.4rem; }
+        .sc-sim-intro { padding-bottom: 20px; }
+        @media (max-width: 860px) {
+            .sc-stats { grid-template-columns: 1fr 1fr; } .sc-cards { grid-template-columns: 1fr; } .sc-race { grid-template-columns: 1fr; }
+            .sc-panel-head { flex-direction: column; } .sc-nav { padding: 12px 18px; }
+            .sc-links a:not(.sc-gh) { display: none; } .sc-links { gap: 12px; } .sc-hero, .sc-section { padding-left: 18px; padding-right: 18px; }
+        }
     </style>
 </head>
 <body>
+    <nav class="sc-nav">
+        <a class="sc-brand" href="#top">AtlasPay</a>
+        <div class="sc-links">
+            <a href="#guarantees">Guarantees</a>
+            <a href="#lab">Concurrency lab</a>
+            <a href="#architecture">Architecture</a>
+            <a href="#simulator">Checkout simulator</a>
+            <a class="sc-gh" href="https://github.com/Falcon-J/AtlasPay" target="_blank" rel="noopener">GitHub →</a>
+        </div>
+    </nav>
+
+    <section class="sc-hero" id="top">
+        <p class="sc-eyebrow">Go · Kafka · PostgreSQL · Redis · Docker</p>
+        <h1>Checkout that stays correct when everything happens twice, at once, or mid-crash.</h1>
+        <p class="sc-lede">AtlasPay is a four-service checkout backend: gateway, order/saga, payment, and inventory. Every concurrency hazard below is enforced by a database constraint or compare-and-set, covered by a race-detector test, and replayed in CI by a failure-injection script.</p>
+        <div class="sc-stats">
+            <div><b>1</b><span>charge from 64 concurrent duplicate requests</span></div>
+            <div><b>0</b><span>double refunds across 32 racing refund calls</span></div>
+            <div><b>167/167</b><span>checkouts completed at 1,000 RPM · p95 520 ms</span></div>
+            <div><b>10</b><span>failure-injection workflows in CI: SIGKILL, Kafka down, duplicate delivery</span></div>
+        </div>
+        <p class="sc-note">Numbers come from local Docker Compose runs recorded in <a href="https://github.com/Falcon-J/AtlasPay/tree/main/docs/evidence" target="_blank" rel="noopener">docs/evidence</a>. The card network is simulated.</p>
+    </section>
+
+    <section class="sc-section" id="guarantees">
+        <h2>Correctness guarantees</h2>
+        <div class="sc-cards">
+            <article><h3>Idempotent payments</h3><p>A unique key with <code>INSERT … ON CONFLICT DO NOTHING</code> is the concurrency boundary, so there is no read-then-write race. A replay returns the real outcome: a declined payment stays declined.</p></article>
+            <article><h3>Compare-and-set transitions</h3><p><code>UPDATE … WHERE status = $from</code> finalizes payments and refunds. When two writers race, exactly one wins and the other sees a conflict.</p></article>
+            <article><h3>No oversell</h3><p>Reservations take a row lock with <code>SELECT … FOR UPDATE</code>, and <code>CHECK (reserved_qty &lt;= quantity)</code> backs them up. One reservation per (order, SKU), even under duplicate delivery.</p></article>
+            <article><h3>Crash-safe sagas</h3><p>Lease-based saga claims and uncommitted Kafka offsets mean a worker killed mid-payment is picked up by another worker. Idempotent steps converge to one reservation and one payment.</p></article>
+            <article><h3>Unknown ≠ failed</h3><p>A timeout is retried with backoff, then the saga is suspended, never compensated. Stock is released only on a real business failure, such as a declined card.</p></article>
+            <article><h3>Transactional outbox</h3><p>An order and its <code>order.created</code> event commit in one transaction. A leased publisher retries after Kafka recovers, and poison messages go to a DLQ after bounded retries.</p></article>
+        </div>
+    </section>
+
+    <section class="sc-section" id="lab">
+        <h2>Concurrency lab</h2>
+        <p class="sc-sub">These browser visualizations replay the algorithms the backend runs. The real proofs are the tests and smoke scripts linked on each panel.</p>
+
+        <div class="sc-panel">
+            <div class="sc-panel-head">
+                <div><h3>1 · 64 duplicate payment requests at the same instant</h3>
+                <p>Naive code checks "does this key exist?" and then inserts. AtlasPay lets the unique index decide.</p></div>
+                <button onclick="scRace()">Fire 64 requests</button>
+            </div>
+            <div class="sc-race">
+                <div><h4>Naive: SELECT, then INSERT</h4><div class="sc-dots" id="sc-naive"></div><p class="sc-result" id="sc-naive-result">-</p></div>
+                <div><h4>AtlasPay: INSERT … ON CONFLICT</h4><div class="sc-dots" id="sc-atlas"></div><p class="sc-result" id="sc-atlas-result">-</p></div>
+            </div>
+            <p class="sc-proof">Proof: <code>TestConcurrentDuplicateRequestsCreateOnePayment</code> (go test -race)</p>
+        </div>
+
+        <div class="sc-panel">
+            <div class="sc-panel-head">
+                <div><h3>2 · SIGKILL the order worker in the middle of the payment step</h3>
+                <p>The saga claim is a lease. The Kafka offset was never committed, so the event comes back.</p></div>
+                <button onclick="scCrash()">Run crash replay</button>
+            </div>
+            <ol class="sc-timeline" id="sc-crash"></ol>
+            <p class="sc-proof">Proof: <code>scripts/saga-crash-replay-smoke.ps1</code> runs <code>docker compose kill -s KILL order-service</code> in CI</p>
+        </div>
+
+        <div class="sc-panel">
+            <div class="sc-panel-head">
+                <div><h3>3 · Declined card vs payment timeout</h3>
+                <p>A decline is a business answer, so the saga compensates. A timeout is an unknown outcome, so the saga retries and then suspends.</p></div>
+                <div class="sc-btns"><button onclick="scPolicy('declined')">Card declined (402)</button><button onclick="scPolicy('timeout')">Payment timeout (503)</button></div>
+            </div>
+            <ol class="sc-timeline" id="sc-policy"></ol>
+            <p class="sc-proof">Proof: <code>TestDeclinedPaymentCompensatesImmediately</code>, <code>TestPersistentOutageSuspendsWithoutReleasingInventory</code></p>
+        </div>
+    </section>
+
+    <section class="sc-section" id="architecture">
+        <h2>Architecture</h2>
+        <div class="sc-arch">
+            <div class="sc-box">Client</div><div class="sc-arrow">→</div>
+            <div class="sc-box sc-strong">API Gateway<small>JWT · rate limit</small></div><div class="sc-arrow">→</div>
+            <div class="sc-col">
+                <div class="sc-box">Order / Saga<small>outbox · claims · 16 Kafka workers</small></div>
+                <div class="sc-box">Payment<small>idempotency · CAS</small></div>
+                <div class="sc-box">Inventory<small>row locks · reservations</small></div>
+            </div><div class="sc-arrow">↔</div>
+            <div class="sc-col">
+                <div class="sc-box sc-infra">Kafka<small>atlaspay.orders ×16 · atlaspay.dlq</small></div>
+                <div class="sc-box sc-infra">PostgreSQL<small>source of truth</small></div>
+                <div class="sc-box sc-infra">Redis<small>cache-aside</small></div>
+            </div>
+        </div>
+        <p class="sc-sub">Saga: <code>reserve_inventory → process_payment → commit_inventory → confirm_order</code>. Design notes: <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/003-transient-vs-business-failures.md" target="_blank" rel="noopener">ADR 003</a>.</p>
+    </section>
+
+    <section class="sc-section sc-sim-intro" id="simulator">
+        <h2>Checkout simulator</h2>
+        <p class="sc-sub">When the backend runs locally (<code>make up</code>, then open <code>localhost:8080</code>), this panel places real orders and shows their persisted saga steps. On the hosted page it runs as a browser simulation.</p>
+    </section>
 
     <header>
         <div class="logo">
@@ -730,6 +886,78 @@
         setInterval(fetchGlobalStock, 1500);
 
         init();
+    </script>
+    <script>
+        // Showcase visualizations. Kept separate from the checkout simulator script above.
+        const scSleep = ms => new Promise(r => setTimeout(r, ms));
+        const scBusy = {};
+        function scDots(id) {
+            const el = document.getElementById(id);
+            el.replaceChildren(...Array.from({ length: 64 }, () => document.createElement('i')));
+            return [...el.children];
+        }
+        async function scRace() {
+            if (scBusy.race) return; scBusy.race = true;
+            const naive = scDots('sc-naive'), atlas = scDots('sc-atlas');
+            document.getElementById('sc-naive-result').textContent = 'running…';
+            document.getElementById('sc-atlas-result').textContent = 'running…';
+            // Each request arrives within ~4 ms; a DB round trip takes ~3 ms.
+            const reqs = Array.from({ length: 64 }, (_, i) => ({ i, at: Math.random() * 4 })).sort((a, b) => a.at - b.at);
+            const firstCommit = reqs[0].at + 3;
+            let charges = 0;
+            for (const r of reqs) {
+                await scSleep(18);
+                const dup = r.at < firstCommit; // naive: the SELECT ran before the first INSERT committed
+                if (dup) charges++;
+                naive[r.i].className = dup ? 'charge' : 'replay';
+                atlas[r.i].className = r === reqs[0] ? 'first' : 'replay';
+            }
+            document.getElementById('sc-naive-result').innerHTML = `<span style="color:var(--danger)">${charges} charges</span> for one purchase`;
+            document.getElementById('sc-atlas-result').innerHTML = `<span style="color:var(--success)">1 charge</span>, 63 idempotent replays`;
+            scBusy.race = false;
+        }
+        async function scPlay(id, lines) {
+            if (scBusy[id]) return; scBusy[id] = true;
+            const el = document.getElementById(id); el.replaceChildren();
+            for (const [cls, text, wait] of lines) {
+                const li = document.createElement('li'); li.className = cls; li.textContent = text; el.appendChild(li);
+                await scSleep(wait ?? 550);
+            }
+            scBusy[id] = false;
+        }
+        function scCrash() {
+            scPlay('sc-crash', [
+                ['info', 'worker-3 consumes order.created (partition 7, offset 1042)'],
+                ['info', 'claim saga lease: saga_claims(order, event) → running, expires +2m'],
+                ['ok', 'reserve_inventory ✓  (row lock, 1 reservation)'],
+                ['warn', 'process_payment … payments row inserted, status = processing'],
+                ['bad', 'SIGKILL worker-3: offset 1042 never committed', 900],
+                ['info', 'consumer group rebalances; worker-9 receives offset 1042 again'],
+                ['info', 'claim saga lease: same event id → claim granted'],
+                ['ok', 'reserve_inventory ✓  unique (order_id, sku) → existing reservation reused'],
+                ['ok', 'process_payment ✓  same idempotency key → processing payment resumed, not duplicated'],
+                ['ok', 'commit_inventory ✓   confirm_order ✓'],
+                ['done', 'Converged: 1 reservation · 1 payment · order confirmed · offset committed'],
+            ]);
+        }
+        function scPolicy(kind) {
+            const common = [['ok', 'reserve_inventory ✓  stock held for this order']];
+            scPlay('sc-policy', kind === 'declined' ? [
+                ...common,
+                ['bad', 'process_payment → 402 Payment declined (business answer)'],
+                ['warn', 'compensate: release_inventory ✓ (reserved_qty restored)'],
+                ['done', 'Order failed cleanly. Customer not charged, stock available again.'],
+            ] : [
+                ...common,
+                ['warn', 'process_payment → 503 timeout: outcome UNKNOWN'],
+                ['warn', 'retry in 200 ms → 503'], ['warn', 'retry in 400 ms → 503'], ['warn', 'retry in 800 ms → 503'],
+                ['bad', 'retry budget spent → saga SUSPENDED (no compensation, stock still held)', 900],
+                ['info', 'Kafka redelivers the event after payment recovers'],
+                ['ok', 'process_payment ✓  same idempotency key'],
+                ['done', 'Order confirmed. Stock was never released while the charge was in doubt.'],
+            ]);
+        }
+        scRace(); scCrash(); scPolicy('timeout');
     </script>
 </body>
 </html>
