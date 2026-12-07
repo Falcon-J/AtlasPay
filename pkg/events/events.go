@@ -100,16 +100,16 @@ type OrderCreatedPayload struct {
 	OrderID    string      `json:"order_id"`
 	UserID     string      `json:"user_id"`
 	Items      []OrderItem `json:"items"`
-	TotalPrice float64     `json:"total_price"`
+	TotalCents int64       `json:"total_cents"`
 	Currency   string      `json:"currency"`
 }
 
 // OrderItem represents an item in order events
 type OrderItem struct {
-	SKU       string  `json:"sku"`
-	Name      string  `json:"name"`
-	Quantity  int     `json:"quantity"`
-	UnitPrice float64 `json:"unit_price"`
+	SKU            string `json:"sku"`
+	Name           string `json:"name"`
+	Quantity       int    `json:"quantity"`
+	UnitPriceCents int64  `json:"unit_price_cents"`
 }
 
 // InventoryReservedPayload represents inventory reserved event data
@@ -133,12 +133,12 @@ type InventoryFailedPayload struct {
 
 // PaymentProcessedPayload represents payment processed event data
 type PaymentProcessedPayload struct {
-	PaymentID string  `json:"payment_id"`
-	OrderID   string  `json:"order_id"`
-	UserID    string  `json:"user_id"`
-	Amount    float64 `json:"amount"`
-	Currency  string  `json:"currency"`
-	Status    string  `json:"status"`
+	PaymentID   string `json:"payment_id"`
+	OrderID     string `json:"order_id"`
+	UserID      string `json:"user_id"`
+	AmountCents int64  `json:"amount_cents"`
+	Currency    string `json:"currency"`
+	Status      string `json:"status"`
 }
 
 // PaymentFailedPayload represents payment failure event data

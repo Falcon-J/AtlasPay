@@ -11,7 +11,7 @@ type OrderPlacementData struct {
 	OrderID        string
 	UserID         string
 	Items          []OrderItem
-	TotalAmount    float64
+	AmountCents    int64
 	Currency       string
 	PaymentMethod  string
 	IdempotencyKey string
@@ -39,7 +39,7 @@ type InventoryService interface {
 
 // PaymentService interface for payment operations
 type PaymentService interface {
-	ProcessPayment(ctx context.Context, orderID, userID string, amount float64, currency, method, idempotencyKey string) error
+	ProcessPayment(ctx context.Context, orderID, userID string, amountCents int64, currency, method, idempotencyKey string) error
 }
 
 // OrderPlacementSaga creates the order placement saga
@@ -94,14 +94,14 @@ func OrderPlacementSaga(
 
 				logger.Info(ctx).
 					Str("order_id", initial.OrderID).
-					Float64("amount", initial.TotalAmount).
+					Int64("amount_cents", initial.AmountCents).
 					Msg("processing payment")
 
 				return paymentSvc.ProcessPayment(
 					ctx,
 					initial.OrderID,
 					initial.UserID,
-					initial.TotalAmount,
+					initial.AmountCents,
 					initial.Currency,
 					initial.PaymentMethod,
 					initial.IdempotencyKey,

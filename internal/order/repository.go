@@ -48,9 +48,9 @@ func (r *Repository) Create(ctx context.Context, order *Order, event *events.Eve
 
 	// Insert order
 	_, err = tx.Exec(ctx, `
-		INSERT INTO orders (id, user_id, status, total_price, currency, created_at, updated_at)
+		INSERT INTO orders (id, user_id, status, total_cents, currency, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, order.ID, order.UserID, order.Status, order.TotalPrice, order.Currency, order.CreatedAt, order.UpdatedAt)
+	`, order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.CreatedAt, order.UpdatedAt)
 	if err != nil {
 		return err
 	}
@@ -59,13 +59,13 @@ func (r *Repository) Create(ctx context.Context, order *Order, event *events.Eve
 	for i := range order.Items {
 		order.Items[i].ID = uuid.New().String()
 		order.Items[i].OrderID = order.ID
-		order.Items[i].TotalPrice = order.Items[i].UnitPrice * float64(order.Items[i].Quantity)
+		order.Items[i].TotalCents = order.Items[i].UnitPriceCents * int64(order.Items[i].Quantity)
 
 		_, err = tx.Exec(ctx, `
-			INSERT INTO order_items (id, order_id, sku, name, quantity, unit_price, total_price)
+			INSERT INTO order_items (id, order_id, sku, name, quantity, unit_price_cents, total_cents)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 		`, order.Items[i].ID, order.Items[i].OrderID, order.Items[i].SKU, order.Items[i].Name,
-			order.Items[i].Quantity, order.Items[i].UnitPrice, order.Items[i].TotalPrice)
+			order.Items[i].Quantity, order.Items[i].UnitPriceCents, order.Items[i].TotalCents)
 		if err != nil {
 			return err
 		}
@@ -254,9 +254,9 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*Order, error) {
 	// Cache miss - query DB
 	order := &Order{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, user_id, status, total_price, currency, created_at, updated_at
+		SELECT id, user_id, status, total_cents, currency, created_at, updated_at
 		FROM orders WHERE id = $1
-	`, id).Scan(&order.ID, &order.UserID, &order.Status, &order.TotalPrice, &order.Currency, &order.CreatedAt, &order.UpdatedAt)
+	`, id).Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &order.CreatedAt, &order.UpdatedAt)
 
 	if err == pgx.ErrNoRows {
 		return nil, nil
@@ -278,7 +278,7 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*Order, error) {
 
 func (r *Repository) getOrderItems(ctx context.Context, orderID string) ([]OrderItem, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, order_id, sku, name, quantity, unit_price, total_price
+		SELECT id, order_id, sku, name, quantity, unit_price_cents, total_cents
 		FROM order_items WHERE order_id = $1
 	`, orderID)
 	if err != nil {
@@ -289,7 +289,7 @@ func (r *Repository) getOrderItems(ctx context.Context, orderID string) ([]Order
 	var items []OrderItem
 	for rows.Next() {
 		var item OrderItem
-		if err := rows.Scan(&item.ID, &item.OrderID, &item.SKU, &item.Name, &item.Quantity, &item.UnitPrice, &item.TotalPrice); err != nil {
+		if err := rows.Scan(&item.ID, &item.OrderID, &item.SKU, &item.Name, &item.Quantity, &item.UnitPriceCents, &item.TotalCents); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -344,7 +344,7 @@ func (r *Repository) List(ctx context.Context, filter *OrderFilter) ([]*Order, i
 	}
 
 	// Query orders
-	query := `SELECT id, user_id, status, total_price, currency, created_at, updated_at 
+	query := `SELECT id, user_id, status, total_cents, currency, created_at, updated_at
 			  FROM orders WHERE 1=1`
 
 	args = []interface{}{}
@@ -376,7 +376,7 @@ func (r *Repository) List(ctx context.Context, filter *OrderFilter) ([]*Order, i
 	var orders []*Order
 	for rows.Next() {
 		order := &Order{}
-		if err := rows.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalPrice, &order.Currency, &order.CreatedAt, &order.UpdatedAt); err != nil {
+		if err := rows.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &order.CreatedAt, &order.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		orders = append(orders, order)

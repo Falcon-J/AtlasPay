@@ -24,6 +24,14 @@ evidence.
 - Redis cache-aside reads for order and inventory lookups.
 - Saga-style checkout workflow with inventory reservation, payment processing, inventory commit, order confirmation, and compensation on payment failure.
 - Payment idempotency through `idempotency_key` and a unique database constraint.
+  Replays return the stored outcome (a declined payment stays declined), a
+  `processing` payment left by a crash is resumed, and status changes and
+  refunds are compare-and-set updates. See ADR 003.
+- Transient step failures (5xx, timeouts) are retried with backoff and then
+  suspend the saga instead of compensating, so an unknown payment outcome
+  never releases stock.
+- Money is stored and computed as `int64` cents; order lines are priced from
+  the inventory catalog on the server.
 - Kafka-backed async order trigger when `KAFKA_ENABLED=true`:
   - `POST /api/orders` persists the order and publishes `order.created`.
   - The order worker consumes `atlaspay.orders` and runs the saga.

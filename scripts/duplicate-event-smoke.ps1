@@ -91,9 +91,9 @@ $payload = @{
         sku = "LAPTOP-001"
         name = "Product LAPTOP-001"
         quantity = 1
-        unit_price = 99.99
+        unit_price_cents = 199999
     })
-    total_price = 99.99
+    total_cents = 199999
     currency = "USD"
 }
 

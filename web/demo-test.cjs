@@ -29,9 +29,9 @@ function fixture({ hostname = 'localhost', offline = false, states = ['completed
             if (url.includes('/api/inventory/')) data = { item: { quantity: 12, reserved_qty: 2 } };
             if (url.endsWith('/api/orders')) {
                 status = postStatus;
-                if (!invalidPost) data = { order: { id: 'order-1', status: 'pending', total_price: 73, currency: 'USD' } };
+                if (!invalidPost) data = { order: { id: 'order-1', status: 'pending', total_cents: 7300, currency: 'USD' } };
             }
-            if (url.endsWith('/api/orders/order-1')) data = { order: { id: 'order-1', status: 'confirmed', total_price: 73, currency: 'USD' } };
+            if (url.endsWith('/api/orders/order-1')) data = { order: { id: 'order-1', status: 'confirmed', total_cents: 7300, currency: 'USD' } };
             if (url.endsWith('/saga')) {
                 status = sagaError || (sagaReads === 0 && states[0] === 'not-started' ? 404 : 200);
                 data = { status: states[Math.min(sagaReads++, states.length - 1)], step_logs: [{ step_name: 'ReserveInventory', status: 'completed' }] };

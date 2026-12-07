@@ -40,8 +40,8 @@ jobs:
       - name: Build application processes
         run: docker run --rm -v "$PWD:/src" -w /src golang:1.25 go build -buildvcs=false -v ./cmd/api-gateway ./cmd/order-service ./cmd/payment-service ./cmd/inventory-service
 
-      - name: Run Go tests
-        run: docker run --rm -v "$PWD:/src" -w /src golang:1.25 go test -buildvcs=false ./...
+      - name: Run Go tests with race detector
+        run: docker run --rm -v "$PWD:/src" -w /src golang:1.25 go test -race -buildvcs=false ./...
 
       - name: Validate Docker Compose
         run: docker compose config --quiet
@@ -234,8 +234,8 @@ jobs:
           test -n "$FAILED_ID"
 
           for ORDER_ID in "$SUCCESS_ID" "$FAILED_ID"; do
-            grep "$ORDER_ID" backend.log | grep -q 'event published'
-            grep "$ORDER_ID" backend.log | grep -q 'event processed'
+            grep -F "$ORDER_ID" backend.log | grep -F 'event published' > /dev/null
+            grep -F "$ORDER_ID" backend.log | grep -F 'event processed' > /dev/null
           done
 
       - name: Upload backend logs on failure

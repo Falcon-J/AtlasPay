@@ -5,7 +5,7 @@ function Add-SmokeInventory {
         [ValidateRange(1, 1000000)][int]$Quantity = 1
     )
     $id = [guid]::NewGuid().ToString()
-    $sql = "INSERT INTO inventory (id, sku, name, description, quantity, unit_price) VALUES ('$id', '$Sku', 'Smoke $Sku', '', $Quantity, 99.99) ON CONFLICT (sku) DO UPDATE SET quantity = inventory.quantity + EXCLUDED.quantity, version = inventory.version + 1, updated_at = CURRENT_TIMESTAMP;"
+    $sql = "INSERT INTO inventory (id, sku, name, description, quantity, unit_price_cents) VALUES ('$id', '$Sku', 'Smoke $Sku', '', $Quantity, 9999) ON CONFLICT (sku) DO UPDATE SET quantity = inventory.quantity + EXCLUDED.quantity, version = inventory.version + 1, updated_at = CURRENT_TIMESTAMP;"
     docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U atlaspay -d atlaspay -c $sql | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to seed local Compose inventory for $Sku" }
 }
@@ -20,7 +20,7 @@ function Test-SmokePaymentReplay {
     $body = @{
         user_id = $payment.user_id
         order_id = $payment.order_id
-        amount = $payment.amount
+        amount_cents = $payment.amount_cents
         currency = $payment.currency
         payment_method = $payment.payment_method
         idempotency_key = $payment.idempotency_key

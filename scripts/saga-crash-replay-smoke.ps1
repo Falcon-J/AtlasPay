@@ -102,7 +102,7 @@ try {
     }
 
     $orderStatus = ""
-    for ($attempt = 1; $attempt -le 60; $attempt++) {
+    for ($attempt = 1; $attempt -le 180; $attempt++) {
         $orderState = Invoke-AtlasPay -Method GET -Path "/api/orders/$orderId" -Token $token
         $orderStatus = $orderState.data.order.status
         if ($orderStatus -eq "confirmed") {

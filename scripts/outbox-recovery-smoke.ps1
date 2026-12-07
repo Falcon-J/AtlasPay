@@ -72,7 +72,9 @@ try {
 
     $status = ""
     $afterRecovery = ""
-    for ($attempt = 1; $attempt -le 40; $attempt++) {
+    # After a broker restart the 16-member consumer group must reconnect and
+    # rebalance before the published event is consumed; allow up to 90 s.
+    for ($attempt = 1; $attempt -le 180; $attempt++) {
         $orderState = Invoke-AtlasPay -Method GET -Path "/api/orders/$orderId" -Token $token
         $status = $orderState.data.order.status
         $afterRecovery = Query-Outbox -OrderId $orderId

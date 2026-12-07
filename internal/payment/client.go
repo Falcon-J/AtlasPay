@@ -98,10 +98,10 @@ func (c *Client) ProcessPaymentV2(ctx context.Context, userID string, req *Creat
 }
 
 // ProcessPayment satisfies the saga.PaymentService interface.
-func (c *Client) ProcessPayment(ctx context.Context, orderID, userID string, amount float64, currency, method, idempotencyKey string) error {
+func (c *Client) ProcessPayment(ctx context.Context, orderID, userID string, amountCents int64, currency, method, idempotencyKey string) error {
 	_, err := c.ProcessPaymentV2(ctx, userID, &CreatePaymentRequest{
 		OrderID:        orderID,
-		Amount:         amount,
+		AmountCents:    amountCents,
 		Currency:       currency,
 		PaymentMethod:  method,
 		IdempotencyKey: idempotencyKey,
