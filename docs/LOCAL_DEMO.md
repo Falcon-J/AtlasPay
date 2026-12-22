@@ -1,6 +1,6 @@
 # Local backend demonstration
 
-The hosted UI is a browser simulation. The local UI connects to the real API gateway, Order/Saga, Inventory, and Payment services backed by PostgreSQL, Redis, and Kafka. This is a development setup for learning and interviews, not a production deployment.
+The hosted site runs the fault simulator, which needs no backend. The local console connects to the real API gateway, Order/Saga, Inventory, and Payment services backed by PostgreSQL, Redis, and Kafka. This is a development setup for learning and interviews, not a production deployment.
 
 ## Start
 
@@ -10,7 +10,7 @@ Install Docker Desktop with Linux containers and PowerShell 7. From the reposito
 ./scripts/start-local-demo.ps1
 ```
 
-Open [the local demo](http://localhost:8085). The first run builds Go inside Docker; no host Go installation is required. Allow time for image downloads and service startup. The launcher starts the core backend and a static nginx UI; optional Kafka UI, metrics, and tracing containers are not required.
+Open [the local console](http://localhost:8085/console.html). The first run builds Go inside Docker; no host Go installation is required. Allow time for image downloads and service startup. The launcher starts the core backend and a static nginx UI; optional Kafka UI, metrics, and tracing containers are not required.
 
 The gateway uses port 8080 and the UI binds to the loopback interface on port 8085. Use `localhost` in the browser so its origin matches the existing CORS configuration. Existing Compose infrastructure also exposes development ports; run this on a trusted local machine.
 
@@ -52,4 +52,4 @@ The published CI run on commit `9e8fa95` passed build/tests and the Compose chec
 - At a 390px viewport, document width did not exceed viewport width. This is a basic narrow-screen check, not comprehensive accessibility or cross-browser certification.
 - Node regressions cover pending state, denied saga reads, actual totals/steps, explicit modes, and unknown create outcomes without replacement requests. Launcher/fixture/status/polling self-checks and local security smoke passed.
 
-A lost order creation response can leave the accepted order ID unknown. Backend checkout remains blocked after reconnect rather than resubmitting. Inspect that user's orders through the API; durable client retry/reconciliation is outside this demo scope. The browser session is in memory; reloading creates a new ordinary demo user. Expired sessions require reloading only when no unresolved order needs inspection.
+A lost order creation response can leave the accepted order ID unknown. Backend checkout remains blocked after reconnect rather than resubmitting. Inspect that user's orders through the API. The API itself supports a safe retry: resend the same basket with the same `Idempotency-Key` header and it returns the first order. The console sends a key but does not retry on its own. The browser session is in memory; reloading creates a new ordinary demo user. Expired sessions require reloading only when no unresolved order needs inspection.

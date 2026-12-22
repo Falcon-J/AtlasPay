@@ -1,7 +1,6 @@
 package saga
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -15,19 +14,26 @@ import (
 // ship goods that were never paid for, or cancel goods that were.
 var ErrSuspended = errors.New("saga suspended after transient step failures")
 
-// IsTransient reports whether a step error is an infrastructure failure
-// (dependency down, timeout, 5xx) rather than a business decision such as a
-// declined payment or insufficient stock. Only business failures compensate.
-func IsTransient(err error) bool {
-	if err == nil {
+// IsBusinessFailure reports whether a dependency understood the request and
+// said no: a declined card, not enough stock, a conflicting state. Only these
+// answers may trigger compensation.
+//
+// The list is explicit so the default is the safe direction. An error nobody
+// classified (a raw database error, a cancelled context, a 401 caused by a
+// rotated service token) is an unknown outcome, not a refusal.
+func IsBusinessFailure(err error) bool {
+	var appErr *apperrors.AppError
+	if !errors.As(err, &appErr) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch appErr.Code {
+	case http.StatusBadRequest, http.StatusPaymentRequired, http.StatusConflict, http.StatusUnprocessableEntity:
 		return true
 	}
-	var appErr *apperrors.AppError
-	if errors.As(err, &appErr) {
-		return appErr.Code >= http.StatusInternalServerError
-	}
 	return false
+}
+
+// IsTransient reports whether a step error leaves the outcome unknown.
+func IsTransient(err error) bool {
+	return err != nil && !IsBusinessFailure(err)
 }

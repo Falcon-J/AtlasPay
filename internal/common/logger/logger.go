@@ -56,3 +56,8 @@ func Warn(ctx context.Context) *zerolog.Event {
 func Fatal(ctx context.Context) *zerolog.Event {
 	return log.Fatal().Str("correlation_id", GetCorrelationID(ctx))
 }
+
+// Discard drops all log output. The simulator runs thousands of checkouts.
+func Discard() {
+	log = zerolog.Nop()
+}

@@ -17,7 +17,7 @@ api-gateway:8080 --private HTTP--> order-service:8083
                                   Order/Saga consumer
 
 All processes --> PostgreSQL
-Order/Inventory --> Redis
+Inventory --> Redis
 ```
 
 The gateway may run local adapters when a standalone service URL is absent,
@@ -25,7 +25,8 @@ but the deployment manifests select the four-process topology. The
 transactional outbox is owned by Order/Saga persistence: the order and its
 `order.created` event commit together, and a publisher later sends the event
 to Kafka. A saga then coordinates inventory reservation and payment, records
-state in PostgreSQL, and compensates on a failed step.
+state in PostgreSQL, and compensates if stock or payment is refused. Once the
+card has been charged it only moves forward.
 
 ## Reliability boundaries
 
@@ -46,6 +47,17 @@ state in PostgreSQL, and compensates on a failed step.
 - Payment idempotency is enforced by the database unique constraint on
   `payments.idempotency_key`. Inventory reservation uniqueness is enforced by
   `(order_id, sku)` plus the inventory row lock.
+
+- `POST /api/orders` accepts an `Idempotency-Key`. The key is unique per user in
+  PostgreSQL, so concurrent retries create one order.
+- Reservations lock stock rows in SKU order, so two baskets with the same items
+  cannot deadlock. Only the transaction that moves a reservation out of
+  `reserved` changes the stock count.
+- Cancel and checkout compete for one compare-and-set on the order status.
+  Cancel works only while the order is `pending`; later it returns 409.
+- Every 15 seconds the order service requeues sagas whose lease expired and
+  orders whose event was never claimed.
+- These rules are checked by a [fault simulator](adr/004-deterministic-simulation.md).
 
 ## Health and observability
 

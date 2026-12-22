@@ -18,11 +18,11 @@ handling, saga snapshots/step logs, and order state transitions.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/internal/v1/orders` | Create an order and durable outbox event |
+| `POST` | `/internal/v1/orders` | Create an order and durable outbox event; honours `Idempotency-Key` |
 | `GET` | `/internal/v1/orders` | List the authenticated user's orders |
 | `GET` | `/internal/v1/orders/{id}` | Read an order |
 | `GET` | `/internal/v1/orders/{id}/saga` | Read durable saga state |
-| `PATCH` | `/internal/v1/orders/{id}/cancel` | Cancel an owned order |
+| `PATCH` | `/internal/v1/orders/{id}/cancel` | Cancel an owned order while it is `pending`; 409 once checkout has started |
 | `GET` | `/health/live` | Process liveness |
 | `GET` | `/health/ready` | Database/cache readiness check |
 | `GET` | `/health` | Legacy health compatibility route |

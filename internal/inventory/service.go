@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	stderrors "errors"
 
 	"github.com/atlaspay/platform/internal/common/errors"
 	"github.com/atlaspay/platform/internal/common/logger"
@@ -10,11 +11,11 @@ import (
 
 // Service handles inventory business logic
 type Service struct {
-	repo *Repository
+	repo Store
 }
 
 // NewService creates a new inventory service
-func NewService(repo *Repository) *Service {
+func NewService(repo Store) *Service {
 	return &Service{repo: repo}
 }
 
@@ -47,6 +48,16 @@ func (s *Service) CheckAvailability(ctx context.Context, items []ReserveItemRequ
 	return true, nil
 }
 
+// reserveError keeps "no stock" apart from "the database had a problem". The
+// first compensates the order; the second is retried.
+func reserveError(err error) error {
+	var stockErr *StockError
+	if stderrors.As(err, &stockErr) {
+		return errors.ErrInsufficientStock.WithDetails(stockErr.Error())
+	}
+	return errors.ErrInternalServer.WithDetails(err.Error())
+}
+
 // ReserveStock reserves inventory for an order
 func (s *Service) ReserveStock(ctx context.Context, orderID string, sagaItems []saga.OrderItem) error {
 	reqItems := make([]ReserveItemRequest, len(sagaItems))
@@ -60,7 +71,7 @@ func (s *Service) ReserveStock(ctx context.Context, orderID string, sagaItems []
 	_, err := s.repo.ReserveStock(ctx, orderID, reqItems)
 	if err != nil {
 		logger.Error(ctx).Err(err).Str("order_id", orderID).Msg("failed to reserve stock")
-		return errors.ErrInsufficientStock.WithDetails(err.Error())
+		return reserveError(err)
 	}
 
 	logger.Info(ctx).
@@ -76,7 +87,7 @@ func (s *Service) ReserveStockV2(ctx context.Context, req *ReserveRequest) ([]*R
 	reservations, err := s.repo.ReserveStock(ctx, req.OrderID, req.Items)
 	if err != nil {
 		logger.Error(ctx).Err(err).Str("order_id", req.OrderID).Msg("failed to reserve stock")
-		return nil, errors.ErrInsufficientStock.WithDetails(err.Error())
+		return nil, reserveError(err)
 	}
 
 	logger.Info(ctx).
@@ -117,6 +128,10 @@ func (s *Service) GetReservations(ctx context.Context, orderID string) ([]*Reser
 // RestockItem adds stock to the inventory
 func (s *Service) RestockItem(ctx context.Context, sku string, quantity int) error {
 	if err := s.repo.UpdateStock(ctx, sku, quantity); err != nil {
+		var stockErr *StockError
+		if stderrors.As(err, &stockErr) {
+			return errors.ErrNotFound.WithDetails(stockErr.Error())
+		}
 		logger.Error(ctx).Err(err).Str("sku", sku).Int("quantity", quantity).Msg("failed to restock")
 		return errors.ErrInternalServer.WithDetails(err.Error())
 	}

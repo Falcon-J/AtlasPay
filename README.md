@@ -1,108 +1,103 @@
 # AtlasPay
 
 [![CI](https://github.com/Falcon-J/AtlasPay/actions/workflows/ci.yml/badge.svg)](https://github.com/Falcon-J/AtlasPay/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go)](https://go.dev/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**A checkout system built to stay correct under concurrency, duplicate delivery, and crashes.**
+A checkout backend in Go that stays correct when requests time out, workers die and events arrive twice, with a simulator that tries to prove otherwise.
 
-AtlasPay is a Go checkout backend with four services: API gateway, Order/Saga, Payment, and Inventory. They coordinate through Kafka and PostgreSQL. It covers the questions that come up in a payments system design interview: *What happens if the same event arrives twice? What if two workers grab the same order? What if the process dies after charging the card but before confirming the order?* Each answer is enforced in code, covered by a test, and replayed in CI by a failure-injection script.
+**[Try to break it in your browser](https://atlas-pay-two.vercel.app)**: remove a safeguard and the page finds the shortest sequence of events that charges a customer twice, oversells stock or loses an order. It runs this repository's Go code compiled to WebAssembly.
 
-> Scope: AtlasPay is a reliability lab, not a production payment processor. The card network is simulated behind a `Gateway` interface. All numbers below come from local Docker Compose runs.
+Four services (API gateway, Order/Saga, Payment, Inventory) coordinate through Kafka and PostgreSQL. It is a reliability project, not a payment processor: the card network is simulated, and every number below comes from a local machine.
 
----
+## How it is tested
 
-## Correctness guarantees
+| | What runs | What it is good at |
+| --- | --- | --- |
+| `make sim` | The real order, payment, stock and saga code against modelled storage and network, through 100,000 seeded fault schedules | Rare timings. A failure is a seed that replays exactly. |
+| PostgreSQL tests | Concurrent requests against a real database, plus one suite that checks the simulator's models against it | Locks, constraints and SQL |
+| `make smoke` | The full stack in Docker with containers killed mid-checkout and Kafka stopped | Wiring between services |
 
-| Problem | Guarantee | How it is enforced | Proven by |
-| --- | --- | --- | --- |
-| Duplicate payment requests (retries, races) | At most one charge per idempotency key | `UNIQUE(idempotency_key)` + `INSERT ... ON CONFLICT DO NOTHING` as the concurrency boundary, never read-then-write | `TestConcurrentDuplicateRequestsCreateOnePayment` (64 goroutines), `scripts/payment-service-contract-smoke.ps1` |
-| Replay of a declined or in-flight payment | A replay returns the **real** outcome; a declined payment can never confirm an order | Replay maps the stored status to its result; `processing` is resumed, not trusted | `TestReplayOfDeclinedPaymentStillFails`, `TestGatewayOutageLeavesPaymentResumable` |
-| Two finalizers / two refunds racing | Exactly one state transition wins | Compare-and-set `UPDATE ... WHERE id = $1 AND status = $from` | `TestConcurrentRefundsSucceedOnce` (32 goroutines) |
-| Overselling stock | Reserved quantity never exceeds stock | `SELECT ... FOR UPDATE` row lock + `CHECK (reserved_qty <= quantity)` | Schema constraint in `migrations/001_initial.sql`; load runs in `docs/evidence/` |
-| Duplicate Kafka delivery of `order.created` | One saga per order, one reservation per `(order, sku)` | Lease-based `saga_claims` row + unique `(order_id, sku)` reservation index | `TestRepositoryClaimSagaLease`, `scripts/duplicate-event-smoke.ps1` |
-| Order-service crash mid-saga | Saga resumes after restart and converges to exactly one reservation and one payment | Uncommitted Kafka offset is redelivered; lease expiry allows reclaim; every step is idempotent | `scripts/saga-crash-replay-smoke.ps1` (SIGKILL during payment) |
-| Dependency outage (payment down, timeout) | **No compensation on unknown outcome.** Transient errors are retried with backoff; the saga is suspended, not rolled back | `saga.IsTransient` separates 5xx/timeouts from business declines (402/409) | `TestPersistentOutageSuspendsWithoutReleasingInventory` |
-| Lost events between DB write and Kafka publish | Orders and their events commit atomically | Transactional outbox, leased publisher with retry | `scripts/outbox-recovery-smoke.ps1` (Kafka stopped during checkout) |
-| Poison messages | Bounded retries, then dead-lettered without blocking the partition | 3 attempts with backoff, then `dead_letter_events` + `atlaspay.dlq` | `scripts/dlq-smoke.ps1` |
-| Float rounding on money | Totals are exact | All amounts are `int64` minor units (cents) end to end; `BIGINT` columns with `CHECK` constraints | `TestCalculateTotalUsesExactMinorUnits` |
-| Client tampering with prices | The client never sets a price | Order lines are priced from the inventory catalog on the server; unknown SKUs are rejected | `order.Service.CreateOrder` |
+The latest 100,000-schedule run injected 195,154 faults and found no violation. Removing any one of six safeguards makes some schedule fail, and a test checks that too. The simulator also found two bugs in AtlasPay that review had missed: [ADR 004](docs/adr/004-deterministic-simulation.md) describes them and what the simulator cannot see.
 
----
+## What it guarantees
+
+| Problem | What happens | How |
+| --- | --- | --- |
+| Customer presses Buy twice, or the reply is lost | One order | `Idempotency-Key` header, unique per user in PostgreSQL; a different basket under the same key gets 409 |
+| Payment request is retried or races | At most one charge | One payment key per order, `INSERT ... ON CONFLICT DO NOTHING`, and the same key sent to the processor |
+| Payment times out | Nothing is refunded or released until the outcome is known | Only an explicit 400, 402, 409 or 422 counts as a refusal ([ADR 003](docs/adr/003-transient-vs-business-failures.md)) |
+| Something fails after the card was charged | The order moves forward, never back | Payment is the saga's pivot step |
+| Two baskets want the same items | No overselling, no deadlock | Row locks taken in SKU order, plus a `CHECK` constraint |
+| Kafka delivers an event twice, or two workers finish one order | Stock is deducted once | Leased saga claims; the reservation's status change decides who deducts |
+| Customer cancels during checkout | Cancelled and never charged, or completed | Both compete for one compare-and-set on the order status |
+| Worker dies mid-checkout | Another worker finishes the order | Every step is safe to repeat; a loop requeues work whose lease ran out |
+| Kafka is down when the order is placed | The order is accepted and processed later | Transactional outbox |
+| An event cannot be processed | Three attempts, then the dead-letter topic | `dead_letter_events` and `atlaspay.dlq` |
+
+Money is `int64` cents throughout, and prices come from the catalog, never from the client.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C[Client] --> G[API Gateway<br/>JWT auth, rate limit]
-    G -->|private HTTP| O[Order/Saga service]
-    G -->|private HTTP| I[Inventory service]
-    G -->|private HTTP| P[Payment service]
-
-    O -->|tx: order + outbox row| DB[(PostgreSQL)]
-    O -->|outbox publisher| K[[Kafka: atlaspay.orders<br/>16 partitions]]
-    K -->|16 consumer workers| O
-    O -->|reserve / commit / release| I
-    O -->|charge, idempotency key| P
-    O -->|exhausted retries| DLQ[[atlaspay.dlq + dead_letter_events]]
+    C[Client] --> G[API gateway<br/>JWT, rate limit]
+    G --> O[Order / Saga]
+    G --> I[Inventory]
+    G --> P[Payment]
+    O -->|order + outbox row in one transaction| DB[(PostgreSQL)]
+    O -->|outbox publisher| K[[Kafka: atlaspay.orders]]
+    K -->|consumer workers| O
+    O -->|reserve, commit, release| I
+    O -->|charge| P
+    O -->|after 3 attempts| DLQ[[atlaspay.dlq]]
     I --> DB
     P --> DB
-    O -.cache-aside.-> R[(Redis)]
 ```
 
-**Checkout saga:** `reserve_inventory → process_payment → commit_inventory → confirm_order`
+Checkout is a saga: `reserve stock → charge card → deduct stock → confirm order`. A refusal before the charge releases the stock and marks the order `failed`. An outage pauses the order, which stays `processing` with its stock held until a worker can finish it.
 
-- A **business failure** (card declined, out of stock) compensates in reverse order: the reservation is released and the order is marked `failed`.
-- A **transient failure** (service down, 5xx, timeout) is retried in-process with capped exponential backoff. If it still fails, the saga is *suspended* and left `running`, so Kafka redelivery resumes it. Releasing stock while a payment's outcome is unknown could sell items a customer has already paid for. See [ADR 003](docs/adr/003-transient-vs-business-failures.md).
+## Run it
 
----
-
-## Quick start
-
-Requirements: Docker. Go 1.25 to run tests on the host. PowerShell 7 (`pwsh`) for the smoke suite.
+You need Docker. Go 1.25 runs the tests, and PowerShell 7 runs the smoke suite.
 
 ```bash
-make up          # Postgres, Redis, Kafka, topics, and the four services, then wait for health
-make test        # unit tests
-make test-race   # unit tests with the race detector
-make smoke       # every failure-injection workflow that CI runs
-make down        # stop and delete volumes
+make up      # start PostgreSQL, Redis, Kafka and the four services
+make test    # unit tests and 5,000 fault schedules
+make sim     # 100,000 fault schedules, no Docker needed
+make smoke   # kill real containers mid-checkout
+make down    # stop and delete volumes
 ```
 
-Try a checkout:
+With the stack up, open [localhost:8080/console.html](http://localhost:8080/console.html), or use the API:
 
 ```bash
 TOKEN=$(curl -s localhost:8080/api/auth/register -H 'Content-Type: application/json' \
   -d '{"email":"me@example.com","password":"correct-horse-9","first_name":"A","last_name":"B"}' | jq -r .data.access_token)
 
-ORDER=$(curl -s localhost:8080/api/orders/ -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+ORDER=$(curl -s localhost:8080/api/orders/ -H "Authorization: Bearer $TOKEN" \
+  -H 'Idempotency-Key: my-first-order' -H 'Content-Type: application/json' \
   -d '{"items":[{"sku":"LAPTOP-001","quantity":1}]}' | jq -r .data.order.id)
 
 curl -s localhost:8080/api/orders/$ORDER/saga -H "Authorization: Bearer $TOKEN" | jq '.data.status, .data.step_logs[].step_name'
 ```
 
-Use SKU `FAIL-PAYMENT-001` to watch a declined payment compensate.
+SKU `FAIL-PAYMENT-001` shows a declined card.
 
----
+## Measured locally, August 2026
 
-## Measured results (local Docker Compose)
-
-| Scenario | Result | Evidence |
+| Load | Finished | Completion p95 |
 | --- | --- | --- |
-| Sustained 1,000 RPM for 10 s, multi-SKU | 167/167 orders **completed**, completion p95 **520 ms** | [`completion-drain-load-output`](docs/evidence/completion-drain-load-output-2026-08-19.txt) |
-| 12,500 RPM submit burst for 5 s | 1,042 accepted, 0% HTTP errors, submit p95 **162 ms** | [`order-submit-load-probe`](docs/evidence/order-submit-load-probe-2026-08-18.txt) |
-| Same burst, drained to completion | 1,041/1,041 completed, completion p95 32 s (drain-bound) | [`checkout-load-probe-workers`](docs/evidence/checkout-load-probe-workers-2026-08-18.txt) |
+| 1,000 orders/min for 10 s | [167 of 167](docs/evidence/completion-drain-load-output-2026-08-19.txt) | 0.52 s |
+| 12,500 orders/min for 5 s | [1,041 of 1,041](docs/evidence/checkout-load-probe-workers-2026-08-18.txt) | 32 s |
 
-The benchmark measures completion from PostgreSQL, not by polling the API, so the load generator does not distort the result. Burst numbers show back-pressure behavior, not sustained capacity. See [PERFORMANCE_RESULTS.md](docs/PERFORMANCE_RESULTS.md).
-
----
+The second row is a queue draining after a burst, not capacity. Both runs predate the locking and recovery changes of December 2026 and have not been repeated since. [Method](docs/PERFORMANCE_RESULTS.md).
 
 ## API
 
 | Method | Endpoint | Notes |
 | --- | --- | --- |
 | POST | `/api/auth/register`, `/api/auth/login`, `/api/auth/refresh`, `/api/auth/logout` | JWT access + refresh tokens |
-| POST | `/api/orders/` | Starts checkout; prices come from the catalog |
+| POST | `/api/orders/` | Starts checkout. Send an `Idempotency-Key` so a retry returns the same order |
+| PATCH | `/api/orders/{id}/cancel` | Only before checkout starts; 409 after |
 | GET | `/api/orders/`, `/api/orders/{id}` | Owner only |
 | GET | `/api/orders/{id}/saga` | Persisted saga state and step log; owner/admin |
 | GET | `/api/payments/{id}` | Payment creation is internal only (public POST returns 405) |
@@ -113,36 +108,27 @@ The benchmark measures completion from PostgreSQL, not by polling the API, so th
 
 Service-to-service calls use `/internal/v1/*` routes, protected by per-service tokens. Details: [SECURITY_PASS.md](docs/SECURITY_PASS.md).
 
----
-
-## Repository layout
+## Where to look
 
 ```text
-cmd/                 four service entrypoints (api-gateway, order-, payment-, inventory-service)
-internal/order       order domain, outbox, saga claims, Kafka handler
-internal/payment     idempotent payments, gateway port, compare-and-set transitions
-internal/inventory   row-locked reservations, commit/release
-internal/common/saga orchestrator, transient-vs-business failure policy
-internal/common/kafka consumer with bounded retry + DLQ
-migrations/          ordered SQL, applied at startup under an advisory lock
-scripts/             failure-injection smoke workflows, k6 load tests
-docs/                ADRs, architecture notes, runbooks, recorded evidence
+internal/sim           fault simulator: scheduler, storage models, checks
+internal/common/saga   saga steps, retries, refusal-or-outage decision
+internal/order         orders, outbox, saga claims, recovery loop
+internal/inventory     reservations and stock locks
+internal/payment       idempotent payments, processor interface
+internal/common/kafka  consumer with bounded retries and dead-letter topic
+cmd/                   four services, and simlab (the WebAssembly build)
+migrations/            SQL, applied at startup under an advisory lock
+scripts/               smoke tests and load tests
 ```
 
-## Design notes
+Decisions: [Kafka boundary](docs/adr/001-kafka-boundary.md) · [dead-letter state](docs/adr/002-dlq-publication-state.md) · [refusals, outages and money](docs/adr/003-transient-vs-business-failures.md) · [fault simulation](docs/adr/004-deterministic-simulation.md). More: [architecture](docs/architecture.md), [runbooks](docs/runbooks/), [current state](docs/CURRENT_STATE.md).
 
-- [ADR 001: Kafka boundary](docs/adr/001-kafka-boundary.md)
-- [ADR 002: DLQ publication state](docs/adr/002-dlq-publication-state.md)
-- [ADR 003: Transient vs business failures, and money as integers](docs/adr/003-transient-vs-business-failures.md)
-- [Architecture deep dive](docs/architecture/ARCHITECTURE_DEEP_DIVE.md) · [Runbooks](docs/runbooks/) · [Current state and limits](docs/CURRENT_STATE.md)
+## Limits
 
-## Known limitations
+- The services share one PostgreSQL instance, each with its own tables. A real split would give each its own database.
+- The card processor is simulated. A real one would receive the same idempotency key.
+- An order can wait as long as an outage lasts, and nothing alerts on that yet.
+- The Kubernetes manifests have not been run on a real cluster.
 
-- PostgreSQL is shared by the services, with separate tables for each owner. A real split would give each service its own database.
-- The payment gateway is simulated. A real processor would be called with the same idempotency key.
-- A suspended saga waits for Kafka redelivery or DLQ replay. There is no automatic sweeper for long outages yet.
-- Kubernetes manifests are provided but have not been validated on a real cluster.
-
-## License
-
-[MIT](LICENSE)
+[MIT licensed](LICENSE)

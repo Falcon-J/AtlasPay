@@ -360,7 +360,7 @@ curl http://169.254.169.254/latest/meta-data/public-ipv4
 
 ---
 
-## 🎯 For Demo/Interview
+## Demo
 
 ### Recommended setup:
 ```bash

@@ -52,7 +52,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Local demo services did not become ready' }
     Initialize-DemoInventory -Sku 'LAPTOP-001'
     Initialize-DemoInventory -Sku 'FAIL-PAYMENT-001'
-    Write-Host 'Open http://localhost:8085 for the local backend demo.'
+    Write-Host 'Open http://localhost:8085/console.html for the local backend demo.'
     Write-Host 'Use scripts/start-local-demo.ps1 again to restart; existing data is retained.'
     $global:LASTEXITCODE = 0
 } finally {

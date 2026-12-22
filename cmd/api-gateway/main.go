@@ -106,7 +106,7 @@ func main() {
 			kafkaProducer = kafka.NewProducer(cfg.Kafka.Brokers)
 			defer kafkaProducer.Close()
 		}
-		orderService := order.NewServiceWithKafka(order.NewRepository(db.Pool, redisCache), inventoryPort, paymentPort, kafkaProducer, cfg.Kafka.Enabled)
+		orderService := order.NewServiceWithKafka(order.NewRepository(db.Pool), inventoryPort, paymentPort, kafkaProducer, cfg.Kafka.Enabled)
 		orderPort = orderService
 		if cfg.Kafka.Enabled {
 			workerCount := cfg.Kafka.Workers

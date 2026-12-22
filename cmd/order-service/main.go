@@ -52,7 +52,7 @@ func main() {
 
 	paymentPort := payment.NewClient(os.Getenv("PAYMENT_SERVICE_URL"), os.Getenv("PAYMENT_SERVICE_TOKEN"))
 	inventoryPort := inventory.NewClient(os.Getenv("INVENTORY_SERVICE_URL"), os.Getenv("INVENTORY_SERVICE_TOKEN"))
-	service := order.NewServiceWithKafka(order.NewRepository(db.Pool, redisCache), inventoryPort, paymentPort, producer, true)
+	service := order.NewServiceWithKafka(order.NewRepository(db.Pool), inventoryPort, paymentPort, producer, true)
 	dlqRepo := dlq.NewRepository(db.Pool)
 	workerCount := cfg.Kafka.Workers
 	if workerCount < 1 {

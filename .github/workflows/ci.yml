@@ -43,6 +43,15 @@ jobs:
       - name: Run Go tests with race detector
         run: docker run --rm -v "$PWD:/src" -w /src golang:1.25 go test -race -buildvcs=false ./...
 
+      - name: Run checkout through 50,000 fault schedules
+        run: docker run --rm -v "$PWD:/src" -w /src golang:1.25 go test -buildvcs=false ./internal/sim -run TestNoScheduleBreaksCheckout -count=1 -v -args -seeds=50000
+
+      - name: Check the website runs the current code
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED=0 -e GOOS=js -e GOARCH=wasm golang:1.25.14 \
+            go build -trimpath -buildvcs=false -ldflags='-s -w' -o /src/rebuilt.wasm ./cmd/simlab
+          cmp rebuilt.wasm web/sim.wasm || { echo "web/sim.wasm is out of date. Run: make wasm"; exit 1; }
+
       - name: Validate Docker Compose
         run: docker compose config --quiet
 
@@ -142,7 +151,7 @@ jobs:
             -e ATLASPAY_INTEGRATION=1 \
             -w /app \
             atlaspay-order-test \
-            go test -buildvcs=false ./internal/order -run TestRepositoryClaimSagaLease -count=1 -v \
+            go test -buildvcs=false -p 1 ./internal/order ./internal/inventory ./internal/sim -run 'TestRepository|TestConcurrent|TestOpposite|TestStores' -count=1 -v \
             2>&1 | tee saga-claim-integration.log
           docker run --rm --network "$NETWORK" \
             -e ATLASPAY_INTEGRATION=1 \

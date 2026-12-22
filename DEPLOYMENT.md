@@ -159,7 +159,6 @@ docker stats
 
 ## 📚 Related Documentation
 
-- [AWS EC2 Step-by-Step Setup](./deployments/AWS_EC2_STEP_BY_STEP.md) - Detailed manual setup guide
 - [Lean Setup for Free Tier](./deployments/AWS_EC2_LEAN_SETUP.md) - Memory-optimized deployment
 - [Local Deployment](./docs/deployment/LOCAL_DEPLOYMENT.md) - Reproducible current local deployment
 - [Architecture Overview](./docs/CURRENT_STATE.md) - System design details
@@ -175,5 +174,3 @@ For deployment issues:
 ---
 
 **Last Updated:** May 12, 2026  
-**Interview Prep Status:** ✅ Complete  
-**Live Demo Status:** ✅ Active

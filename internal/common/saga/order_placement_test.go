@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	apperrors "github.com/atlaspay/platform/internal/common/errors"
 )
 
 type fakeOrderService struct {
@@ -16,7 +18,7 @@ func (f *fakeOrderService) ConfirmOrder(ctx context.Context, orderID string) err
 	return nil
 }
 
-func (f *fakeOrderService) CancelOrder(ctx context.Context, orderID string) error {
+func (f *fakeOrderService) BeginCheckout(ctx context.Context, orderID string) error {
 	return nil
 }
 
@@ -85,7 +87,7 @@ func TestOrderPlacementSagaHappyPath(t *testing.T) {
 func TestOrderPlacementSagaPaymentFailureCompensates(t *testing.T) {
 	orderSvc := &fakeOrderService{}
 	inventorySvc := &fakeInventoryService{}
-	paymentSvc := &fakePaymentService{err: errors.New("payment declined")}
+	paymentSvc := &fakePaymentService{err: apperrors.ErrPaymentFailed}
 
 	sg := OrderPlacementSaga(orderSvc, inventorySvc, paymentSvc)
 	err := NewOrchestrator().Execute(context.Background(), sg, OrderPlacementData{

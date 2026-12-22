@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/atlaspay/platform/internal/common/logger"
@@ -38,11 +37,19 @@ const (
 	SagaCompensated  SagaStatus = "compensated"
 )
 
+// Terminal reports whether the saga has finished, one way or the other.
+func (s SagaStatus) Terminal() bool {
+	return s == SagaCompleted || s == SagaCompensated
+}
+
 // Step represents a saga step with action and compensation
 type Step struct {
 	Name         string
 	Action       func(ctx context.Context, data interface{}) error
 	Compensation func(ctx context.Context, data interface{}) error
+	// Pivot marks the point of no return. Once a pivot step has succeeded the
+	// saga only moves forward: a later failure is retried, never compensated.
+	Pivot bool
 }
 
 // Observer persists saga transitions without coupling the orchestrator to a
@@ -75,9 +82,7 @@ type Saga struct {
 
 // Orchestrator manages saga execution
 type Orchestrator struct {
-	sagas    map[string]*Saga
 	observer Observer
-	mu       sync.RWMutex
 
 	// TransientRetryBudget bounds how long one step is retried in-process
 	// when it fails with a transient error before the saga is suspended.
@@ -93,7 +98,6 @@ func NewOrchestrator(observers ...Observer) *Orchestrator {
 		observer = observers[0]
 	}
 	return &Orchestrator{
-		sagas:                   make(map[string]*Saga),
 		observer:                observer,
 		TransientRetryBudget:    30 * time.Second,
 		TransientRetryBaseDelay: 200 * time.Millisecond,
@@ -155,9 +159,6 @@ func NewSaga(name string, steps []Step) *Saga {
 
 // Execute runs the saga
 func (o *Orchestrator) Execute(ctx context.Context, saga *Saga, initialData interface{}) error {
-	o.mu.Lock()
-	o.sagas[saga.ID] = saga
-	o.mu.Unlock()
 	saga.Data["initial"] = initialData
 	startedAt := time.Now()
 
@@ -166,6 +167,8 @@ func (o *Orchestrator) Execute(ctx context.Context, saga *Saga, initialData inte
 		Str("saga_name", saga.Name).
 		Int("total_steps", len(saga.Steps)).
 		Msg("starting saga execution")
+
+	pivoted := false
 
 	// Execute steps forward
 	for i, step := range saga.Steps {
@@ -191,9 +194,10 @@ func (o *Orchestrator) Execute(ctx context.Context, saga *Saga, initialData inte
 		now := time.Now()
 		saga.StepLogs[i].EndedAt = &now
 
-		if err != nil && IsTransient(err) {
-			// Unknown outcome: keep the saga running and let the caller
-			// redeliver it. Every step is idempotent, so a replay is safe.
+		if err != nil && (pivoted || IsTransient(err)) {
+			// Unknown outcome, or the customer has already been charged: keep
+			// the saga running and let the caller redeliver it. Every step is
+			// idempotent, so a replay is safe.
 			saga.StepLogs[i].Status = StepFailed
 			saga.StepLogs[i].Error = err.Error()
 			saga.UpdatedAt = time.Now()
@@ -230,6 +234,7 @@ func (o *Orchestrator) Execute(ctx context.Context, saga *Saga, initialData inte
 			return err
 		}
 
+		pivoted = pivoted || step.Pivot
 		saga.StepLogs[i].Status = StepCompleted
 		saga.UpdatedAt = time.Now()
 		if err := o.observe(ctx, saga); err != nil {
@@ -330,12 +335,4 @@ func (o *Orchestrator) compensate(ctx context.Context, saga *Saga, failedStep in
 		Msg("saga compensation completed")
 
 	return ErrCompensated
-}
-
-// GetSaga retrieves a saga by ID
-func (o *Orchestrator) GetSaga(id string) (*Saga, bool) {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	saga, exists := o.sagas[id]
-	return saga, exists
 }

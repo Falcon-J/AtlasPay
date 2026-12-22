@@ -76,3 +76,38 @@ func TestDeclinedPaymentCompensatesImmediately(t *testing.T) {
 		t.Fatalf("calls=%d released=%v; a business decline must not be retried and must release stock", pay.calls, inv.released)
 	}
 }
+
+func TestOnlyExplicitBusinessAnswersCompensate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"declined card", apperrors.ErrPaymentFailed, true},
+		{"insufficient stock", apperrors.ErrInsufficientStock, true},
+		{"conflict", apperrors.ErrConflict, true},
+		{"dependency down", apperrors.ErrServiceUnavailable, false},
+		{"rotated service token", apperrors.ErrUnauthorized, false},
+		{"raw database error", errors.New("deadlock detected"), false},
+		{"shutdown", context.Canceled, false},
+	} {
+		if got := IsBusinessFailure(tc.err); got != tc.want {
+			t.Errorf("%s: business=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+type refusingCommit struct{ fakeInventoryService }
+
+func (f *refusingCommit) CommitStock(context.Context, string) error { return apperrors.ErrConflict }
+
+func TestNothingCompensatesAfterTheChargeSucceeds(t *testing.T) {
+	inv, ord := &refusingCommit{}, &fakeOrderService{}
+	err := fastOrchestrator(time.Millisecond).Execute(context.Background(), OrderPlacementSaga(ord, inv, &flakyPayment{}), placementData())
+	if !errors.Is(err, ErrSuspended) {
+		t.Fatalf("err=%v, want ErrSuspended", err)
+	}
+	if inv.released || ord.failed {
+		t.Fatalf("released=%v failed=%v; a charged order must be finished, not failed", inv.released, ord.failed)
+	}
+}
