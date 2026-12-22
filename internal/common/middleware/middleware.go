@@ -154,14 +154,14 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 				}
 				for _, header := range strings.Split(r.Header.Get("Access-Control-Request-Headers"), ",") {
 					switch strings.ToLower(strings.TrimSpace(header)) {
-					case "", "content-type", "authorization", "x-correlation-id":
+					case "", "content-type", "authorization", "x-correlation-id", "idempotency-key":
 					default:
 						http.Error(w, "header not allowed", http.StatusForbidden)
 						return
 					}
 				}
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Correlation-ID")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Correlation-ID, Idempotency-Key")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

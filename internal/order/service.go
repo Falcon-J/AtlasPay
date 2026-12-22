@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/atlaspay/platform/internal/common/errors"
-	"github.com/atlaspay/platform/internal/common/kafka"
 	"github.com/atlaspay/platform/internal/common/logger"
 	"github.com/atlaspay/platform/internal/common/metrics"
 	"github.com/atlaspay/platform/internal/common/saga"
@@ -27,16 +27,16 @@ type InventoryPort interface {
 
 // Service handles order business logic
 type Service struct {
-	repo         *Repository
+	repo         Store
 	inventorySvc InventoryPort
 	paymentSvc   saga.PaymentService
 	orchestrator *saga.Orchestrator
-	producer     *kafka.Producer
+	producer     Publisher
 	kafkaEnabled bool
 }
 
 // NewServiceWithKafka creates a new order service with optional Kafka order processing.
-func NewServiceWithKafka(repo *Repository, inventorySvc InventoryPort, paymentSvc saga.PaymentService, producer *kafka.Producer, kafkaEnabled bool) *Service {
+func NewServiceWithKafka(repo Store, inventorySvc InventoryPort, paymentSvc saga.PaymentService, producer Publisher, kafkaEnabled bool) *Service {
 	return &Service{
 		repo:         repo,
 		inventorySvc: inventorySvc,
@@ -47,22 +47,34 @@ func NewServiceWithKafka(repo *Repository, inventorySvc InventoryPort, paymentSv
 	}
 }
 
+// SetRetryBudget bounds how long one saga step is retried in-process before
+// the saga is suspended for redelivery. Zero suspends on the first failure.
+func (s *Service) SetRetryBudget(budget time.Duration) {
+	s.orchestrator.TransientRetryBudget = budget
+}
+
 // CreateOrder creates a new order
 func (s *Service) CreateOrder(ctx context.Context, userID string, req *CreateOrderRequest) (*Order, error) {
-	// Build order
+	for _, item := range req.Items {
+		if item.Quantity < 1 || item.Quantity > MaxLineQuantity {
+			return nil, errors.ErrBadRequest.WithDetails(fmt.Sprintf("quantity must be between 1 and %d", MaxLineQuantity))
+		}
+	}
+	lines := req.merged()
 	order := &Order{
-		ID:       uuid.New().String(),
-		UserID:   userID,
-		Currency: "USD",
-		Items:    make([]OrderItem, len(req.Items)),
+		ID:             uuid.New().String(),
+		UserID:         userID,
+		Currency:       "USD",
+		Items:          make([]OrderItem, len(lines)),
+		IdempotencyKey: req.IdempotencyKey,
+	}
+	if req.IdempotencyKey != "" {
+		order.RequestHash = hashLines(lines)
 	}
 
 	// Price every line from the inventory catalog. Client-supplied prices are
 	// never trusted; the total charged is derived from server-side data only.
-	for i, item := range req.Items {
-		if item.Quantity < 1 {
-			return nil, errors.ErrBadRequest.WithDetails("quantity must be at least 1")
-		}
+	for i, item := range lines {
 		catalogItem, err := s.inventorySvc.GetItem(ctx, item.SKU)
 		if err != nil {
 			var appErr *errors.AppError
@@ -94,9 +106,17 @@ func (s *Service) CreateOrder(ctx context.Context, userID string, req *CreateOrd
 		}
 	}
 
-	if err := s.repo.Create(ctx, order, orderEvent); err != nil {
+	stored, err := s.repo.Create(ctx, order, orderEvent)
+	if err != nil {
 		logger.Error(ctx).Err(err).Msg("failed to create order")
 		return nil, errors.ErrInternalServer.WithDetails("failed to create order")
+	}
+	if stored.ID != order.ID { // The key was already used; this is a retry.
+		if stored.RequestHash != order.RequestHash {
+			return nil, errors.ErrConflict.WithDetails("idempotency key was already used for a different order")
+		}
+		logger.Info(ctx).Str("order_id", stored.ID).Msg("idempotent order replay")
+		return stored, nil
 	}
 
 	logger.Info(ctx).
@@ -138,8 +158,9 @@ func (s *Service) newOrderCreatedEvent(order *Order) (*events.Event, error) {
 	})
 }
 
-// StartOutboxPublisher delivers committed order events to Kafka and retries
-// failures. The database remains the source of truth for publication state.
+// StartOutboxPublisher delivers committed order events to Kafka, retries
+// failures, and requeues checkouts whose worker disappeared. The database
+// remains the source of truth for publication state.
 func (s *Service) StartOutboxPublisher(ctx context.Context) {
 	if !s.kafkaEnabled || s.producer == nil {
 		return
@@ -148,18 +169,35 @@ func (s *Service) StartOutboxPublisher(ctx context.Context) {
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
+		recovery := time.NewTicker(15 * time.Second)
+		defer recovery.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.publishOutboxBatch(ctx)
+				s.PublishOutbox(ctx)
+			case <-recovery.C:
+				s.RecoverStalled(ctx)
 			}
 		}
 	}()
 }
 
-func (s *Service) publishOutboxBatch(ctx context.Context) {
+// RecoverStalled requeues checkouts that stopped before reaching a final state.
+func (s *Service) RecoverStalled(ctx context.Context) {
+	requeued, err := s.repo.RequeueStalledSagas(ctx)
+	if err != nil {
+		logger.Error(ctx).Err(err).Msg("failed to requeue stalled sagas")
+		return
+	}
+	if requeued > 0 {
+		logger.Warn(ctx).Int64("count", requeued).Msg("requeued stalled sagas")
+	}
+}
+
+// PublishOutbox publishes one batch of committed events.
+func (s *Service) PublishOutbox(ctx context.Context) {
 	pending, err := s.repo.ClaimPendingOutbox(ctx, 50)
 	if err != nil {
 		logger.Error(ctx).Err(err).Msg("failed to claim outbox events")
@@ -199,7 +237,7 @@ func (s *Service) Handle(ctx context.Context, event *events.Event) error {
 		if err != nil {
 			return err
 		}
-		if found && (persistedSaga.Status == saga.SagaCompleted || persistedSaga.Status == saga.SagaCompensated) {
+		if found && persistedSaga.Status.Terminal() {
 			logger.Info(ctx).
 				Str("order_id", payload.OrderID).
 				Str("saga_status", string(persistedSaga.Status)).
@@ -263,11 +301,8 @@ func (s *Service) executeOrderSaga(ctx context.Context, order *Order) error {
 		if stderrors.Is(err, saga.ErrCompensated) {
 			return nil
 		}
-		if stderrors.Is(err, saga.ErrSuspended) {
-			// Leave the order pending; the Kafka retry/redelivery path resumes it.
-			return err
-		}
-		_ = s.FailOrder(ctx, order.ID)
+		// Anything else is unfinished, not failed: the card may be charged.
+		// Redelivery resumes it. Only compensation may fail an order.
 		return err
 	}
 
@@ -281,15 +316,10 @@ func (s *Service) GetSagaState(ctx context.Context, orderID string) (*saga.Saga,
 	if err != nil {
 		return nil, errors.ErrInternalServer.WithDetails(err.Error())
 	}
-	if found {
-		return persisted, nil
-	}
-
-	sg, exists := s.orchestrator.GetSaga(orderID)
-	if !exists {
+	if !found {
 		return nil, errors.ErrOrderNotFound
 	}
-	return sg, nil
+	return persisted, nil
 }
 
 // GetOrder retrieves an order by ID
@@ -320,32 +350,64 @@ func (s *Service) GetUserOrders(ctx context.Context, userID string, page, pageSi
 	return orders, total, nil
 }
 
-// UpdateOrderStatus updates order status (for saga coordination)
-func (s *Service) UpdateOrderStatus(ctx context.Context, id string, status OrderStatus) error {
-	if err := s.repo.UpdateStatus(ctx, id, status); err != nil {
-		logger.Error(ctx).Err(err).Str("order_id", id).Str("status", string(status)).Msg("failed to update order status")
-		return errors.ErrInternalServer.WithDetails(err.Error())
+// transition moves an order with a compare-and-set. If the order is already in
+// the target state the call is a replay and succeeds. Otherwise it returns the
+// status that blocked the move.
+func (s *Service) transition(ctx context.Context, id string, from []OrderStatus, to OrderStatus) (blockedBy OrderStatus, err error) {
+	won, err := s.repo.Transition(ctx, id, from, to)
+	if err != nil {
+		return "", errors.ErrInternalServer.WithDetails(err.Error())
 	}
-
-	logger.Info(ctx).
-		Str("order_id", id).
-		Str("new_status", string(status)).
-		Msg("order status updated")
-
-	return nil
+	if won {
+		logger.Info(ctx).Str("order_id", id).Str("new_status", string(to)).Msg("order status updated")
+		return "", nil
+	}
+	order, err := s.GetOrder(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if order.Status == to {
+		return "", nil
+	}
+	return order.Status, nil
 }
 
-// ConfirmOrder confirms an order (called after successful inventory reservation)
+// BeginCheckout closes the cancellation window. Cancel and checkout race on
+// the same row, so exactly one of them moves the order out of pending.
+func (s *Service) BeginCheckout(ctx context.Context, id string) error {
+	blockedBy, err := s.transition(ctx, id, []OrderStatus{StatusPending}, StatusProcessing)
+	if err != nil {
+		return err
+	}
+	if blockedBy == "" || blockedBy == StatusConfirmed {
+		return nil // Confirmed means a previous attempt finished; replay to the end.
+	}
+	return errors.ErrConflict.WithDetails("order is " + string(blockedBy))
+}
+
+// ConfirmOrder completes checkout after payment and stock commit.
 func (s *Service) ConfirmOrder(ctx context.Context, id string) error {
-	return s.UpdateOrderStatus(ctx, id, StatusConfirmed)
+	blockedBy, err := s.transition(ctx, id, []OrderStatus{StatusProcessing}, StatusConfirmed)
+	if err == nil && blockedBy != "" {
+		err = errors.ErrInternalServer.WithDetails("cannot confirm order in status " + string(blockedBy))
+	}
+	return err
 }
 
-// CancelOrder cancels an order
-func (s *Service) CancelOrder(ctx context.Context, id string) error {
-	return s.UpdateOrderStatus(ctx, id, StatusCancelled)
-}
-
-// FailOrder marks an order as failed
+// FailOrder marks an order as failed during compensation.
 func (s *Service) FailOrder(ctx context.Context, id string) error {
-	return s.UpdateOrderStatus(ctx, id, StatusFailed)
+	blockedBy, err := s.transition(ctx, id, []OrderStatus{StatusPending, StatusProcessing}, StatusFailed)
+	if err == nil && blockedBy != "" {
+		err = errors.ErrInternalServer.WithDetails("cannot fail order in status " + string(blockedBy))
+	}
+	return err
+}
+
+// CancelOrder cancels an order that has not started checkout.
+func (s *Service) CancelOrder(ctx context.Context, id string) error {
+	blockedBy, err := s.transition(ctx, id, []OrderStatus{StatusPending}, StatusCancelled)
+	if err == nil && blockedBy != "" {
+		err = errors.ErrConflict.WithDetails("order is already " + string(blockedBy) + " and can no longer be cancelled")
+	}
+	return err
 }

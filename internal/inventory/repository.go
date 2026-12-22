@@ -1,8 +1,9 @@
+//go:build !js
+
 package inventory
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/atlaspay/platform/internal/common/cache"
@@ -56,7 +57,11 @@ func (r *Repository) GetBySKU(ctx context.Context, sku string) (*InventoryItem, 
 	return item, nil
 }
 
-// ReserveStock reserves inventory for an order using optimistic locking
+// ReserveStock holds stock for every line of an order in one transaction.
+//
+// Rows are locked in SKU order. Two orders for the same pair of SKUs would
+// otherwise lock them in opposite order and deadlock. Repeated lines for a SKU
+// are merged first, because there is one reservation row per (order, SKU).
 func (r *Repository) ReserveStock(ctx context.Context, orderID string, items []ReserveItemRequest) ([]*Reservation, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -65,212 +70,131 @@ func (r *Repository) ReserveStock(ctx context.Context, orderID string, items []R
 	defer tx.Rollback(ctx)
 
 	var reservations []*Reservation
-
-	for _, reqItem := range items {
-		// Get current inventory with lock
-		var item InventoryItem
+	for _, want := range MergeLines(items) {
+		var available int
 		err := tx.QueryRow(ctx, `
-			SELECT id, sku, quantity, reserved_qty, version
-			FROM inventory WHERE sku = $1 FOR UPDATE
-		`, reqItem.SKU).Scan(&item.ID, &item.SKU, &item.Quantity, &item.ReservedQty, &item.Version)
-
+			SELECT quantity - reserved_qty FROM inventory WHERE sku = $1 FOR UPDATE
+		`, want.SKU).Scan(&available)
 		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("item %s not found", reqItem.SKU)
+			return nil, StockErrorf("item %s not found", want.SKU)
 		}
 		if err != nil {
 			return nil, err
 		}
 
-		// A redelivered order event must not reserve the same SKU twice.
-		// The inventory row lock makes this check serialize with another
-		// reservation for the same SKU; the unique index is the database guard.
-		var existingStatus string
-		var existingQuantity int
+		// A redelivered event must not reserve the same SKU twice. The row
+		// lock above serializes this check; the unique index backs it up.
+		existing := &Reservation{OrderID: orderID, SKU: want.SKU}
 		err = tx.QueryRow(ctx, `
-			SELECT status, quantity FROM reservations
+			SELECT id, quantity, status, expires_at, created_at FROM reservations
 			WHERE order_id = $1 AND sku = $2
-		`, orderID, reqItem.SKU).Scan(&existingStatus, &existingQuantity)
+		`, orderID, want.SKU).Scan(&existing.ID, &existing.Quantity, &existing.Status, &existing.ExpiresAt, &existing.CreatedAt)
 		if err == nil {
-			if existingStatus != "reserved" && existingStatus != "committed" {
-				return nil, fmt.Errorf("reservation for %s is already %s", reqItem.SKU, existingStatus)
+			if existing.Status == ReservationReleased {
+				return nil, StockErrorf("reservation for %s was already released", want.SKU)
 			}
-			reservations = append(reservations, &Reservation{
-				OrderID:  orderID,
-				SKU:      reqItem.SKU,
-				Quantity: existingQuantity,
-				Status:   existingStatus,
-			})
+			reservations = append(reservations, existing)
 			continue
 		}
 		if err != pgx.ErrNoRows {
 			return nil, err
 		}
 
-		// Check availability
-		available := item.Quantity - item.ReservedQty
-		if available < reqItem.Quantity {
-			return nil, fmt.Errorf("insufficient stock for %s: available=%d, requested=%d", reqItem.SKU, available, reqItem.Quantity)
+		if available < want.Quantity {
+			return nil, StockErrorf("insufficient stock for %s: available=%d, requested=%d", want.SKU, available, want.Quantity)
 		}
 
-		// Update reserved quantity with optimistic locking
-		result, err := tx.Exec(ctx, `
-			UPDATE inventory 
+		if _, err := tx.Exec(ctx, `
+			UPDATE inventory
 			SET reserved_qty = reserved_qty + $1, version = version + 1, updated_at = $2
-			WHERE sku = $3 AND version = $4
-		`, reqItem.Quantity, time.Now(), reqItem.SKU, item.Version)
-		if err != nil {
+			WHERE sku = $3
+		`, want.Quantity, time.Now(), want.SKU); err != nil {
 			return nil, err
 		}
 
-		if result.RowsAffected() == 0 {
-			return nil, fmt.Errorf("concurrent modification detected for %s, please retry", reqItem.SKU)
-		}
-
-		// Create reservation record
 		reservation := &Reservation{
 			ID:        uuid.New().String(),
 			OrderID:   orderID,
-			SKU:       reqItem.SKU,
-			Quantity:  reqItem.Quantity,
-			Status:    "reserved",
-			ExpiresAt: time.Now().Add(15 * time.Minute), // 15 min reservation window
+			SKU:       want.SKU,
+			Quantity:  want.Quantity,
+			Status:    ReservationReserved,
+			ExpiresAt: time.Now().Add(15 * time.Minute),
 			CreatedAt: time.Now(),
 		}
-
-		_, err = tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO reservations (id, order_id, sku, quantity, status, expires_at, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, reservation.ID, reservation.OrderID, reservation.SKU, reservation.Quantity, reservation.Status, reservation.ExpiresAt, reservation.CreatedAt)
-		if err != nil {
+		`, reservation.ID, reservation.OrderID, reservation.SKU, reservation.Quantity, reservation.Status, reservation.ExpiresAt, reservation.CreatedAt); err != nil {
 			return nil, err
 		}
-
 		reservations = append(reservations, reservation)
-
-		// Invalidate cache
-		r.invalidateCache(ctx, reqItem.SKU)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-
+	for _, reservation := range reservations {
+		r.invalidateCache(ctx, reservation.SKU)
+	}
 	return reservations, nil
 }
 
-// ReleaseStock releases reserved stock for an order
+// ReleaseStock returns an order's held stock. Calling it again is a no-op.
 func (r *Repository) ReleaseStock(ctx context.Context, orderID string) error {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	// Get reservations for this order
-	rows, err := tx.Query(ctx, `
-		SELECT sku, quantity FROM reservations 
-		WHERE order_id = $1 AND status = 'reserved'
-	`, orderID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	var items []struct {
-		SKU      string
-		Quantity int
-	}
-	for rows.Next() {
-		var item struct {
-			SKU      string
-			Quantity int
-		}
-		if err := rows.Scan(&item.SKU, &item.Quantity); err != nil {
-			return err
-		}
-		items = append(items, item)
-	}
-
-	// Release each reservation
-	for _, item := range items {
-		_, err := tx.Exec(ctx, `
-			UPDATE inventory SET reserved_qty = reserved_qty - $1, updated_at = $2
-			WHERE sku = $3
-		`, item.Quantity, time.Now(), item.SKU)
-		if err != nil {
-			return err
-		}
-
-		r.invalidateCache(ctx, item.SKU)
-	}
-
-	// Mark reservations as released
-	_, err = tx.Exec(ctx, `
-		UPDATE reservations SET status = 'released' WHERE order_id = $1
-	`, orderID)
-	if err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
+	return r.settle(ctx, orderID, ReservationReleased, `reserved_qty = i.reserved_qty - s.quantity`)
 }
 
-// CommitStock commits reserved stock (after successful payment)
+// CommitStock deducts an order's held stock after payment. Calling it again is
+// a no-op.
 func (r *Repository) CommitStock(ctx context.Context, orderID string) error {
+	return r.settle(ctx, orderID, ReservationCommitted, `quantity = i.quantity - s.quantity, reserved_qty = i.reserved_qty - s.quantity`)
+}
+
+// settle moves an order's reservations out of "reserved" and applies the
+// matching stock change. The status change is the compare-and-set: stock moves
+// only for rows this call transitioned, so two workers running the same saga
+// cannot deduct twice. set is a constant SQL fragment from the callers above.
+func (r *Repository) settle(ctx context.Context, orderID, status, set string) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	// Get reservations for this order
+	// Take inventory locks in the same order as ReserveStock.
+	if _, err := tx.Exec(ctx, `
+		SELECT 1 FROM inventory
+		WHERE sku IN (SELECT sku FROM reservations WHERE order_id = $1)
+		ORDER BY sku FOR UPDATE
+	`, orderID); err != nil {
+		return err
+	}
+
 	rows, err := tx.Query(ctx, `
-		SELECT sku, quantity FROM reservations 
-		WHERE order_id = $1 AND status = 'reserved'
-	`, orderID)
+		WITH s AS (
+			UPDATE reservations SET status = $2
+			WHERE order_id = $1 AND status = 'reserved'
+			RETURNING sku, quantity
+		)
+		UPDATE inventory AS i
+		SET `+set+`, updated_at = $3
+		FROM s WHERE i.sku = s.sku
+		RETURNING i.sku
+	`, orderID, status, time.Now())
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-
-	var items []struct {
-		SKU      string
-		Quantity int
-	}
-	for rows.Next() {
-		var item struct {
-			SKU      string
-			Quantity int
-		}
-		if err := rows.Scan(&item.SKU, &item.Quantity); err != nil {
-			return err
-		}
-		items = append(items, item)
-	}
-
-	// Deduct from both quantity and reserved_qty
-	for _, item := range items {
-		_, err := tx.Exec(ctx, `
-			UPDATE inventory 
-			SET quantity = quantity - $1, reserved_qty = reserved_qty - $1, updated_at = $2
-			WHERE sku = $3
-		`, item.Quantity, time.Now(), item.SKU)
-		if err != nil {
-			return err
-		}
-
-		r.invalidateCache(ctx, item.SKU)
-	}
-
-	// Mark reservations as committed
-	_, err = tx.Exec(ctx, `
-		UPDATE reservations SET status = 'committed' WHERE order_id = $1
-	`, orderID)
+	skus, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return err
 	}
-
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, sku := range skus {
+		r.invalidateCache(ctx, sku)
+	}
+	return nil
 }
 
 // GetReservationsByOrder retrieves reservations for an order
@@ -307,18 +231,19 @@ func (r *Repository) invalidateCache(ctx context.Context, sku string) {
 	}
 }
 
-// UpdateStock adds or removes stock quantity directly
+// UpdateStock adds stock to an existing SKU.
 func (r *Repository) UpdateStock(ctx context.Context, sku string, quantity int) error {
-	_, err := r.db.Exec(ctx, `
-		INSERT INTO inventory (id, sku, name, description, quantity, reserved_qty, unit_price_cents, version, created_at, updated_at)
-		VALUES ($1, $2, 'Store Console', 'Multiplayer Tycoon Item', $3, 0, 49900, 1, $4, $4)
-		ON CONFLICT (sku) DO UPDATE 
-		SET quantity = inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at
-	`, uuid.New().String(), sku, quantity, time.Now())
+	result, err := r.db.Exec(ctx, `
+		UPDATE inventory SET quantity = quantity + $2, updated_at = $3 WHERE sku = $1
+	`, sku, quantity, time.Now())
 	if err != nil {
 		return err
 	}
-
+	if result.RowsAffected() == 0 {
+		return StockErrorf("item %s not found", sku)
+	}
 	r.invalidateCache(ctx, sku)
 	return nil
 }
+
+var _ Store = (*Repository)(nil)

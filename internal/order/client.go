@@ -1,3 +1,5 @@
+//go:build !js
+
 package order
 
 import (
@@ -37,7 +39,8 @@ type wireResponse struct {
 	Error   *apperrors.AppError `json:"error"`
 }
 
-func (c *Client) do(ctx context.Context, method, path string, userID string, role commonauth.Role, body interface{}, result interface{}) (*wireResponse, error) {
+// do sends one request. headers are extra name/value pairs; empty values are skipped.
+func (c *Client) do(ctx context.Context, method, path string, userID string, role commonauth.Role, body interface{}, result interface{}, headers ...string) (*wireResponse, error) {
 	var requestBody bytes.Buffer
 	if body != nil {
 		if err := json.NewEncoder(&requestBody).Encode(body); err != nil {
@@ -58,6 +61,12 @@ func (c *Client) do(ctx context.Context, method, path string, userID string, rol
 	if userID != "" {
 		req.Header.Set("X-User-ID", userID)
 		req.Header.Set("X-User-Role", string(role))
+	}
+
+	for i := 0; i+1 < len(headers); i += 2 {
+		if headers[i+1] != "" {
+			req.Header.Set(headers[i], headers[i+1])
+		}
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -86,7 +95,8 @@ func (c *Client) do(ctx context.Context, method, path string, userID string, rol
 
 func (c *Client) CreateOrder(ctx context.Context, userID string, req *CreateOrderRequest) (*Order, error) {
 	var result OrderResponse
-	_, err := c.do(ctx, http.MethodPost, "/internal/v1/orders", userID, commonauth.RoleUser, req, &result)
+	_, err := c.do(ctx, http.MethodPost, "/internal/v1/orders", userID, commonauth.RoleUser, req, &result,
+		IdempotencyKeyHeader, req.IdempotencyKey)
 	return result.Order, err
 }
 

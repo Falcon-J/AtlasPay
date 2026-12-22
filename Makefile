@@ -1,4 +1,4 @@
-.PHONY: help up down build test test-race vet smoke logs
+.PHONY: help up down build test test-race sim wasm vet smoke logs
 
 help: ## Show available targets
 	@grep -E '^[a-z-]+:.*##' Makefile | awk -F ':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -20,6 +20,12 @@ test: ## Run unit tests
 
 test-race: ## Run unit tests with the race detector
 	go test -race -count=1 ./...
+
+sim: ## Run checkout through 100,000 fault schedules (change with SEEDS=n)
+	go test ./internal/sim -run 'TestNoScheduleBreaksCheckout|TestRemovingAnySafeguardIsCaught' -count=1 -v -args -seeds=$(or $(SEEDS),100000)
+
+wasm: ## Rebuild the simulator the website runs (pinned Go, so the output is reproducible)
+	CGO_ENABLED=0 GOTOOLCHAIN=go1.25.14 GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags='-s -w' -o web/sim.wasm ./cmd/simlab
 
 vet: ## Run go vet and check gofmt
 	go vet ./...

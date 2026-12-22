@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // EventType represents the type of event
@@ -163,7 +165,7 @@ func NewEvent(eventType EventType, aggregateID, correlationID string, payload in
 	}
 
 	return &Event{
-		ID:            generateEventID(),
+		ID:            uuid.NewString(),
 		Type:          eventType,
 		AggregateID:   aggregateID,
 		CorrelationID: correlationID,
@@ -176,17 +178,4 @@ func NewEvent(eventType EventType, aggregateID, correlationID string, payload in
 // UnmarshalPayload unmarshals the event payload into the given struct
 func (e *Event) UnmarshalPayload(v interface{}) error {
 	return json.Unmarshal(e.Payload, v)
-}
-
-func generateEventID() string {
-	return fmt.Sprintf("%d-%s", time.Now().UnixNano()/1e6, randomString(8))
-}
-
-func randomString(n int) string {
-	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = letters[time.Now().UnixNano()%int64(len(letters))]
-	}
-	return string(b)
 }

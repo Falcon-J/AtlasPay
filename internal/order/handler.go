@@ -1,3 +1,5 @@
+//go:build !js
+
 package order
 
 import (
@@ -10,6 +12,9 @@ import (
 	"github.com/atlaspay/platform/internal/common/response"
 	"github.com/go-chi/chi/v5"
 )
+
+// IdempotencyKeyHeader makes POST /orders safe to retry.
+const IdempotencyKeyHeader = "Idempotency-Key"
 
 // Handler handles order HTTP requests
 type Handler struct {
@@ -40,10 +45,12 @@ func (h *Handler) Routes() chi.Router {
 // @Accept json
 // @Produce json
 // @Security BearerAuth
+// @Param Idempotency-Key header string false "Unique per purchase; a retry with the same key returns the original order"
 // @Param request body CreateOrderRequest true "Order details"
 // @Success 201 {object} OrderResponse
 // @Failure 400 {object} errors.AppError
 // @Failure 401 {object} errors.AppError
+// @Failure 409 {object} errors.AppError "Key already used for a different order"
 // @Router /orders [post]
 func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	claims, ok := auth.UserFromContext(r.Context())
@@ -68,6 +75,12 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 			errors.WriteError(w, errors.ErrBadRequest.WithDetails("invalid item: SKU and quantity > 0 required"))
 			return
 		}
+	}
+
+	req.IdempotencyKey = r.Header.Get(IdempotencyKeyHeader)
+	if len(req.IdempotencyKey) > 100 {
+		errors.WriteError(w, errors.ErrBadRequest.WithDetails("Idempotency-Key must be at most 100 characters"))
+		return
 	}
 
 	order, err := h.service.CreateOrder(r.Context(), claims.UserID, &req)

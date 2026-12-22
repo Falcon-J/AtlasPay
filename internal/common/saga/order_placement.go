@@ -25,8 +25,10 @@ type OrderItem struct {
 
 // OrderService interface for order operations
 type OrderService interface {
+	// BeginCheckout closes the cancellation window. It fails with a business
+	// error if the customer cancelled first.
+	BeginCheckout(ctx context.Context, orderID string) error
 	ConfirmOrder(ctx context.Context, orderID string) error
-	CancelOrder(ctx context.Context, orderID string) error
 	FailOrder(ctx context.Context, orderID string) error
 }
 
@@ -52,9 +54,9 @@ func OrderPlacementSaga(
 		{
 			Name: "saga_init",
 			Action: func(ctx context.Context, data interface{}) error {
-				// Global initialization if needed.
-				// For now, it just serves as a compensation anchor to fail the order.
-				return nil
+				d := data.(map[string]interface{})
+				initial := d["initial"].(OrderPlacementData)
+				return orderSvc.BeginCheckout(ctx, initial.OrderID)
 			},
 			Compensation: func(ctx context.Context, data interface{}) error {
 				d := data.(map[string]interface{})
@@ -107,7 +109,8 @@ func OrderPlacementSaga(
 					initial.IdempotencyKey,
 				)
 			},
-			Compensation: nil, // Note: Inventory release will handle the failure state
+			// After a successful charge there is nothing to undo, only work to finish.
+			Pivot: true,
 		},
 		{
 			Name: "commit_inventory",
@@ -121,7 +124,6 @@ func OrderPlacementSaga(
 
 				return inventorySvc.CommitStock(ctx, initial.OrderID)
 			},
-			Compensation: nil, // No compensation needed - payment already succeeded
 		},
 		{
 			Name: "confirm_order",
@@ -135,7 +137,6 @@ func OrderPlacementSaga(
 
 				return orderSvc.ConfirmOrder(ctx, initial.OrderID)
 			},
-			Compensation: nil, // Let saga_init handle it if this fails (rare as it's just a DB update)
 		},
 	}
 

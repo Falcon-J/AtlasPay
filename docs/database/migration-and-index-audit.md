@@ -11,7 +11,9 @@ and each application image carries the same directory and applies pending
 files during startup. The runner records applied filenames in
 `schema_migrations`, uses a PostgreSQL advisory lock, and applies each ordered
 set in one transaction. The SQL remains idempotent for existing local
-volumes. There is no rollback framework; down migrations are intentionally
+volumes. `migrations/004_checkout_retry_safety.sql` (added 2026-12-22) adds the order
+idempotency key and the indexes used by stalled-order recovery; the table below
+predates it. There is no rollback framework; down migrations are intentionally
 outside this pass.
 
 Every application process fails startup if its migration batch cannot be loaded

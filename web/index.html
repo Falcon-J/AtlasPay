@@ -1,1017 +1,150 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AtlasPay · Concurrency-safe checkout in Go</title>
-    <meta name="description" content="AtlasPay: a Go, Kafka and PostgreSQL checkout backend with idempotent payments, crash-safe sagas, and concurrency guarantees proven by tests.">
-    <meta name="author" content="Omkar Jawalikar">
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050505'/%3E%3Cpath d='M8 23 16 8l8 15' fill='none' stroke='%2300e676' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M11.5 18h9' stroke='%230070f3' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
-    <meta property="og:type" content="website">
-    <meta property="og:url" content="https://atlas-pay-two.vercel.app/">
-    <meta property="og:title" content="AtlasPay · Concurrency-safe checkout in Go">
-    <meta property="og:description" content="Idempotent payments, crash-safe sagas and no oversell, each proven by a race-detector test and a failure-injection script in CI.">
-    <meta property="og:image" content="https://atlas-pay-two.vercel.app/og.png">
-    <meta property="og:image:width" content="1200">
-    <meta property="og:image:height" content="630">
-    <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:image" content="https://atlas-pay-two.vercel.app/og.png">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
-    <style>
-        :root {
-            --bg: #050505;
-            --surface: #111111;
-            --border: #222222;
-            --text: #ffffff;
-            --muted: #888888;
-            --primary: #0070f3;
-            --success: #00e676;
-            --danger: #ff1744;
-            --warning: #ffea00;
-        }
-
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        
-        body {
-            font-family: 'Inter', sans-serif;
-            background-color: var(--bg);
-            color: var(--text);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-
-        /* Header */
-        .sim-panel header {
-            padding: 0 0 18px;
-            border-bottom: 1px solid var(--border);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 16px;
-            flex-wrap: wrap;
-        }
-
-        .logo { font-weight: 600; font-size: 1.05rem; }
-        .mode-badge {
-            display: inline-block;
-            margin-left: 10px;
-            padding: 5px 9px;
-            border: 1px solid var(--border);
-            border-radius: 999px;
-            color: var(--warning);
-            font-size: 0.75rem;
-            font-weight: 600;
-            vertical-align: middle;
-        }
-        .mode-badge.live { color: var(--success); border-color: var(--success); }
-        .score-board { display: flex; gap: 24px; font-weight: 600; font-size: 0.95rem; font-family: 'JetBrains Mono', monospace; }
-        .score-board span { color: var(--success); }
-
-        .sim-panel main {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            padding-top: 8px;
-            gap: 20px;
-        }
-
-        /* Visualizer Pipeline */
-        .pipeline-container {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 20px;
-            margin-top: 16px;
-            position: relative;
-            width: 100%;
-            max-width: 760px;
-        }
-
-        .node {
-            background: var(--surface);
-            border: 2px solid var(--border);
-            border-radius: 16px;
-            padding: 30px;
-            width: 200px;
-            text-align: center;
-            position: relative;
-            z-index: 2;
-            transition: all 0.3s ease;
-        }
-        .sim-panel .node h2 { font-size: 1.05rem; letter-spacing: 0; margin-bottom: 8px; }
-        .node p { font-family: 'JetBrains Mono'; font-size: 0.9rem; color: var(--muted); }
-
-        .node.active {
-            border-color: var(--primary);
-            box-shadow: 0 0 20px rgba(0, 112, 243, 0.3);
-            transform: scale(1.05);
-        }
-        .node.success {
-            border-color: var(--success);
-            box-shadow: 0 0 20px rgba(0, 230, 118, 0.3);
-        }
-        .node.error {
-            border-color: var(--danger);
-            box-shadow: 0 0 20px rgba(255, 23, 68, 0.3);
-            animation: shake 0.4s ease-in-out;
-        }
-
-        .connector {
-            flex: 1;
-            height: 4px;
-            background: var(--border);
-            position: relative;
-            z-index: 1;
-            overflow: hidden;
-        }
-
-        .packet {
-            position: absolute;
-            top: -3px;
-            left: 0;
-            width: 10px;
-            height: 10px;
-            border-radius: 50%;
-            background: var(--primary);
-            opacity: 0;
-            box-shadow: 0 0 10px var(--primary);
-        }
-
-        @keyframes packetMoveForward {
-            0% { left: 0; opacity: 1; }
-            100% { left: 100%; opacity: 1; }
-        }
-        @keyframes packetMoveBackward {
-            0% { left: 100%; opacity: 1; background: var(--danger); box-shadow: 0 0 10px var(--danger); }
-            100% { left: 0; opacity: 1; background: var(--danger); box-shadow: 0 0 10px var(--danger); }
-        }
-
-        @keyframes shake {
-            0%, 100% { transform: translateX(0); }
-            25% { transform: translateX(-5px); }
-            75% { transform: translateX(5px); }
-        }
-
-        /* Controls */
-        .controls {
-            display: flex;
-            gap: 28px;
-            background: var(--bg);
-            padding: 24px;
-            border-radius: 16px;
-            border: 1px solid var(--border);
-            width: 100%;
-            justify-content: space-between;
-        }
-
-        .control-group h3 { font-size: 0.95rem; }
-        .control-group {
-            display: flex;
-            flex-direction: column;
-            gap: 15px;
-            flex: 1;
-        }
-
-        .sim-panel main button {
-            background: var(--text);
-            color: var(--bg);
-            border: none;
-            border-radius: 8px;
-            padding: 12px 18px;
-            font-size: 0.95rem;
-            font-weight: 600;
-            font-family: inherit;
-            cursor: pointer;
-            transition: transform 0.1s;
-        }
-        button:active { transform: scale(0.96); }
-        button:disabled { opacity: 0.5; cursor: not-allowed; }
-
-        .sim-panel main .btn-restock { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
-
-        .explanation {
-            width: 100%;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 18px 20px;
-        }
-        .explanation h3 { margin-bottom: 8px; font-size: 0.95rem; }
-        .explanation p { color: var(--muted); line-height: 1.6; }
-        #backend-result, #terminal { overflow-wrap: anywhere; }
-        #saga-steps { padding-left: 20px; margin-bottom: 12px; }
-        
-        .toggles {
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-        }
-
-        .toggle-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-
-        /* Switch */
-        .switch { position: relative; display: inline-block; width: 44px; height: 24px; flex-shrink: 0; }
-        .switch input { opacity: 0; width: 0; height: 0; }
-        .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: var(--border); transition: .2s; border-radius: 24px; }
-        .slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background-color: var(--muted); transition: .2s; border-radius: 50%; }
-        input:checked + .slider { background-color: var(--primary); }
-        input:checked + .slider:before { transform: translateX(20px); background-color: white; }
-        input.glitch:checked + .slider { background-color: var(--danger); }
-
-        #terminal {
-            width: 100%;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 20px;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.85rem;
-            height: 180px;
-            overflow-y: auto;
-            color: var(--muted);
-        }
-        .log-info { color: var(--primary); }
-        .log-success { color: var(--success); }
-        .log-warn { color: var(--warning); }
-        .log-fail { color: var(--danger); }
-        @media (max-width: 600px) {
-            .score-board { gap: 16px; flex-wrap: wrap; }
-            .pipeline-container { gap: 8px; margin-top: 16px; }
-            .node { width: 28%; min-width: 0; padding: 12px 6px; }
-            .sim-panel .node h2 { font-size: 0.9rem; }
-            .mode-badge { margin-left: 0; }
-            .logo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-            #store-id-el { margin-left: 0 !important; }
-            .node p { font-size: 0.75rem; }
-            .controls { flex-direction: column; padding: 18px; }
-        }
-        /* Showcase */
-        html { scroll-behavior: smooth; }
-        .sc-nav { position: sticky; top: 0; z-index: 10; display: flex; justify-content: space-between; align-items: center; padding: 14px 40px; background: rgba(5,5,5,0.85); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
-        .sc-brand { color: var(--text); font-weight: 800; text-decoration: none; letter-spacing: -0.02em; }
-        .sc-links { display: flex; gap: 22px; flex-wrap: wrap; }
-        .sc-links a { color: var(--muted); text-decoration: none; font-size: 0.9rem; }
-        .sc-links a:hover, .sc-gh { color: var(--text) !important; }
-        .sc-hero { max-width: 1080px; margin: 0 auto; padding: 80px 40px 40px; }
-        .sc-eyebrow { color: var(--primary); font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; margin-bottom: 18px; }
-        .sc-hero h1 { font-size: clamp(2rem, 4.5vw, 3.4rem); line-height: 1.08; letter-spacing: -0.03em; max-width: 900px; }
-        .sc-lede { color: #bbb; font-size: 1.15rem; line-height: 1.6; max-width: 760px; margin-top: 22px; }
-        .sc-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-top: 44px; }
-        .sc-stats div { background: var(--surface); padding: 22px; }
-        .sc-stats b { display: block; font-size: 2rem; color: var(--success); font-family: 'JetBrains Mono', monospace; }
-        .sc-stats span { color: var(--muted); font-size: 0.88rem; line-height: 1.4; }
-        .sc-note { color: var(--muted); font-size: 0.8rem; margin-top: 12px; }
-        .sc-note a, .sc-sub a { color: var(--primary); }
-        .sc-section { max-width: 1080px; width: 100%; margin: 0 auto; padding: 56px 40px 8px; }
-        .sc-section h2 { font-size: 1.8rem; letter-spacing: -0.02em; margin-bottom: 10px; }
-        .sc-sub { color: var(--muted); line-height: 1.6; margin-bottom: 22px; }
-        .sc-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 22px; }
-        .sc-cards article, .sc-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px; }
-        .sc-cards h3 { font-size: 1rem; margin-bottom: 8px; }
-        .sc-cards p, .sc-panel-head p { color: #aaa; font-size: 0.9rem; line-height: 1.55; }
-        code { font-family: 'JetBrains Mono', monospace; font-size: 0.82em; color: #9cdcfe; }
-        .sc-panel { margin-bottom: 18px; }
-        .sc-panel-head { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 18px; }
-        .sc-panel-head h3 { font-size: 1.05rem; margin-bottom: 6px; }
-        .sc-panel button { background: var(--primary); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; white-space: nowrap; font-family: inherit; }
-        .sc-panel button:hover { filter: brightness(1.15); }
-        .sc-btns { display: flex; gap: 8px; flex-wrap: wrap; }
-        .sc-race { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-        .sc-race h4 { font-size: 0.85rem; color: var(--muted); margin-bottom: 10px; font-weight: 500; }
-        .sc-dots { display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px; }
-        .sc-dots i { aspect-ratio: 1; border-radius: 3px; background: #222; transition: background 0.2s; }
-        .sc-dots i.charge { background: var(--danger); }
-        .sc-dots i.first { background: var(--success); }
-        .sc-dots i.replay { background: #1f4d36; }
-        .sc-result { margin-top: 10px; font-family: 'JetBrains Mono', monospace; font-size: 0.9rem; }
-        .sc-proof { color: var(--muted); font-size: 0.8rem; margin-top: 14px; overflow-wrap: anywhere; }
-        .sc-timeline { list-style: none; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; min-height: 40px; }
-        .sc-timeline li { padding: 6px 0 6px 22px; position: relative; color: #ccc; animation: scIn 0.25s ease; }
-        .sc-timeline li::before { content: ''; position: absolute; left: 4px; top: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-        .sc-timeline li.ok::before { background: var(--success); } .sc-timeline li.bad::before { background: var(--danger); } .sc-timeline li.warn::before { background: var(--warning); } .sc-timeline li.info::before { background: var(--primary); }
-        .sc-timeline li.done { color: var(--success); font-weight: 700; }
-        @keyframes scIn { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
-        .sc-arch { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 22px 0; }
-        .sc-col { display: flex; flex-direction: column; gap: 10px; }
-        .sc-box { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; font-weight: 600; font-size: 0.92rem; }
-        .sc-box small { display: block; color: var(--muted); font-weight: 400; font-size: 0.75rem; margin-top: 3px; }
-        .sc-strong { border-color: var(--primary); } .sc-infra { border-style: dashed; }
-        .sc-arrow { color: var(--muted); font-size: 1.4rem; }
-        .sc-byline { color: var(--muted); font-size: 0.95rem; margin-top: 18px; }
-        .sc-byline a { color: var(--text); text-decoration: none; border-bottom: 1px solid #444; }
-        .sc-byline a:hover { border-color: var(--text); }
-        .sc-footer { max-width: 1080px; width: 100%; margin: 64px auto 0; padding: 32px 40px 48px; border-top: 1px solid var(--border); display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 28px; }
-        .sc-footer h4 { font-size: 0.8rem; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 12px; }
-        .sc-footer ul { list-style: none; display: flex; flex-direction: column; gap: 8px; }
-        .sc-footer a { color: #ccc; text-decoration: none; font-size: 0.9rem; }
-        .sc-footer a:hover { color: var(--text); }
-        .sc-footer p { color: var(--muted); font-size: 0.9rem; line-height: 1.6; }
-        @media (max-width: 860px) { .sc-footer { grid-template-columns: 1fr; padding: 28px 18px 40px; } }
-        @media (max-width: 860px) {
-            .sc-stats { grid-template-columns: 1fr 1fr; } .sc-cards { grid-template-columns: 1fr; } .sc-race { grid-template-columns: 1fr; }
-            .sc-panel-head { flex-direction: column; } .sc-nav { padding: 12px 18px; }
-            .sc-arch { flex-direction: column; align-items: stretch; gap: 8px; }
-            .sc-arch .sc-arrow { transform: rotate(90deg); align-self: center; line-height: 1; }
-            .sc-col { width: 100%; }
-            .sc-links a:not(.sc-gh) { display: none; } .sc-links { gap: 12px; } .sc-hero, .sc-section { padding-left: 18px; padding-right: 18px; }
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AtlasPay checkout fault simulator</title>
+<meta name="description" content="Switch off a safeguard and watch a real Go checkout backend charge someone twice. AtlasPay's order, payment and stock code runs in your browser under injected faults.">
+<meta name="author" content="Omkar Jawalikar">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23111314'/%3E%3Cpath d='M7 10h18M25 10l-4-3M25 10l-4 3M25 22H7' stroke='%23fff' stroke-width='2.5' fill='none' stroke-linecap='round'/%3E%3Cpath d='M12 18l8 8M20 18l-8 8' stroke='%23ff5a50' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://atlas-pay-two.vercel.app/">
+<meta property="og:title" content="Try to make this checkout charge someone twice">
+<meta property="og:description" content="A Go checkout backend running in your browser while requests time out, workers die and events arrive twice. Switch off a safeguard and watch what breaks.">
+<meta property="og:image" content="https://atlas-pay-two.vercel.app/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://atlas-pay-two.vercel.app/og.png">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..112,400..750&display=swap">
+<link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="lab.css">
 </head>
 <body>
-    <nav class="sc-nav">
-        <a class="sc-brand" href="#top">AtlasPay</a>
-        <div class="sc-links">
-            <a href="#guarantees">Guarantees</a>
-            <a href="#lab">Concurrency lab</a>
-            <a href="#architecture">Architecture</a>
-            <a href="#simulator">Checkout simulator</a>
-            <a class="sc-gh" href="https://github.com/Falcon-J/AtlasPay" target="_blank" rel="noopener">GitHub →</a>
+<header class="band top">
+  <a class="brand" href="./">AtlasPay</a>
+  <nav aria-label="Site">
+    <a href="https://github.com/Falcon-J/AtlasPay">Source on GitHub</a>
+    <a href="https://www.linkedin.com/in/omkar-jawalikar/">Omkar Jawalikar</a>
+  </nav>
+</header>
+
+<main>
+<section class="band intro">
+  <h1>Try to make this checkout charge someone twice</h1>
+  <p class="lede">Two shoppers want the last three consoles. AtlasPay’s Go code handles their orders in your browser while requests time out, workers die and events arrive twice. Remove a safeguard and see what breaks.</p>
+</section>
+
+<section class="band bench" aria-label="Fault simulator">
+  <div class="lab">
+    <form id="controls" class="controls">
+      <fieldset>
+        <legend>Remove a safeguard</legend>
+        <div id="options"></div>
+      </fieldset>
+      <button type="submit" id="run">Run 2,000 schedules</button>
+    </form>
+
+    <div class="result">
+      <div id="verdict" class="verdict" role="status">
+        <p id="headline" class="headline">Loading the simulator…</p>
+        <p id="detail">1.6 MB of Go compiled to WebAssembly.</p>
+      </div>
+      <div id="ledger" class="ledger" hidden></div>
+      <div id="trace" class="trace" hidden>
+        <div class="trace-bar">
+          <h2 id="trace-title"></h2>
+          <div class="trace-actions">
+            <button type="button" id="another" class="quiet">Another schedule</button>
+            <button type="button" id="share" class="quiet">Copy link</button>
+          </div>
         </div>
-    </nav>
-
-    <section class="sc-hero" id="top">
-        <p class="sc-eyebrow">Go · Kafka · PostgreSQL · Redis · Docker</p>
-        <h1>Checkout that stays correct when everything happens twice, at once, or mid-crash.</h1>
-        <p class="sc-lede">AtlasPay is a four-service checkout backend: gateway, order/saga, payment, and inventory. Every concurrency hazard below is enforced by a database constraint or compare-and-set, covered by a race-detector test, and replayed in CI by a failure-injection script.</p>
-        <div class="sc-stats">
-            <div><b>1</b><span>charge from 64 concurrent duplicate requests</span></div>
-            <div><b>0</b><span>double refunds across 32 racing refund calls</span></div>
-            <div><b>167/167</b><span>checkouts completed at 1,000 RPM · p95 520 ms</span></div>
-            <div><b>10</b><span>failure-injection workflows in CI: SIGKILL, Kafka down, duplicate delivery</span></div>
-        </div>
-        <p class="sc-note">Numbers come from local Docker Compose runs recorded in <a href="https://github.com/Falcon-J/AtlasPay/tree/main/docs/evidence" target="_blank" rel="noopener">docs/evidence</a>. The card network is simulated.</p>
-        <p class="sc-byline">Designed and built by <a href="https://github.com/Falcon-J" target="_blank" rel="noopener">Omkar Jawalikar</a>
-            · <a href="https://www.linkedin.com/in/omkar-jawalikar/" target="_blank" rel="noopener">LinkedIn</a>
-            <!-- TODO(owner): add a résumé link, e.g. · <a href="/resume.pdf" target="_blank" rel="noopener">Résumé</a> -->
-        </p>
-    </section>
-
-    <section class="sc-section" id="guarantees">
-        <h2>Correctness guarantees</h2>
-        <div class="sc-cards">
-            <article><h3>Idempotent payments</h3><p>A unique key with <code>INSERT … ON CONFLICT DO NOTHING</code> is the concurrency boundary, so there is no read-then-write race. A replay returns the real outcome: a declined payment stays declined.</p></article>
-            <article><h3>Compare-and-set transitions</h3><p><code>UPDATE … WHERE status = $from</code> finalizes payments and refunds. When two writers race, exactly one wins and the other sees a conflict.</p></article>
-            <article><h3>No oversell</h3><p>Reservations take a row lock with <code>SELECT … FOR UPDATE</code>, and <code>CHECK (reserved_qty &lt;= quantity)</code> backs them up. One reservation per (order, SKU), even under duplicate delivery.</p></article>
-            <article><h3>Crash-safe sagas</h3><p>Lease-based saga claims and uncommitted Kafka offsets mean a worker killed mid-payment is picked up by another worker. Idempotent steps converge to one reservation and one payment.</p></article>
-            <article><h3>Unknown ≠ failed</h3><p>A timeout is retried with backoff, then the saga is suspended, never compensated. Stock is released only on a real business failure, such as a declined card.</p></article>
-            <article><h3>Transactional outbox</h3><p>An order and its <code>order.created</code> event commit in one transaction. A leased publisher retries after Kafka recovers, and poison messages go to a DLQ after bounded retries.</p></article>
-        </div>
-    </section>
-
-    <section class="sc-section" id="lab">
-        <h2>Concurrency lab</h2>
-        <p class="sc-sub">These browser visualizations replay the algorithms the backend runs. The real proofs are the tests and smoke scripts linked on each panel.</p>
-
-        <div class="sc-panel">
-            <div class="sc-panel-head">
-                <div><h3>1 · 64 duplicate payment requests in a 40 ms burst</h3>
-                <p>Naive code checks "does this key exist?" and then inserts. AtlasPay lets the unique index decide.</p></div>
-                <button onclick="scRace()">Fire 64 requests</button>
-            </div>
-            <div class="sc-race">
-                <div><h4>Naive: SELECT, then INSERT</h4><div class="sc-dots" id="sc-naive"></div><p class="sc-result" id="sc-naive-result">-</p></div>
-                <div><h4>AtlasPay: INSERT … ON CONFLICT</h4><div class="sc-dots" id="sc-atlas"></div><p class="sc-result" id="sc-atlas-result">-</p></div>
-            </div>
-            <p class="sc-proof">Proof: <code>TestConcurrentDuplicateRequestsCreateOnePayment</code> (go test -race)</p>
-        </div>
-
-        <div class="sc-panel">
-            <div class="sc-panel-head">
-                <div><h3>2 · SIGKILL the order worker in the middle of the payment step</h3>
-                <p>The saga claim is a lease. The Kafka offset was never committed, so the event comes back.</p></div>
-                <button onclick="scCrash()">Run crash replay</button>
-            </div>
-            <ol class="sc-timeline" id="sc-crash"></ol>
-            <p class="sc-proof">Proof: <code>scripts/saga-crash-replay-smoke.ps1</code> runs <code>docker compose kill -s KILL order-service</code> in CI</p>
-        </div>
-
-        <div class="sc-panel">
-            <div class="sc-panel-head">
-                <div><h3>3 · Declined card vs payment timeout</h3>
-                <p>A decline is a business answer, so the saga compensates. A timeout is an unknown outcome, so the saga retries and then suspends.</p></div>
-                <div class="sc-btns"><button onclick="scPolicy('declined')">Card declined (402)</button><button onclick="scPolicy('timeout')">Payment timeout (503)</button></div>
-            </div>
-            <ol class="sc-timeline" id="sc-policy"></ol>
-            <p class="sc-proof">Proof: <code>TestDeclinedPaymentCompensatesImmediately</code>, <code>TestPersistentOutageSuspendsWithoutReleasingInventory</code></p>
-        </div>
-    </section>
-
-    <section class="sc-section" id="architecture">
-        <h2>Architecture</h2>
-        <div class="sc-arch">
-            <div class="sc-box">Client</div><div class="sc-arrow">→</div>
-            <div class="sc-box sc-strong">API Gateway<small>JWT · rate limit</small></div><div class="sc-arrow">→</div>
-            <div class="sc-col">
-                <div class="sc-box">Order / Saga<small>outbox · claims · 16 Kafka workers</small></div>
-                <div class="sc-box">Payment<small>idempotency · CAS</small></div>
-                <div class="sc-box">Inventory<small>row locks · reservations</small></div>
-            </div><div class="sc-arrow">↔</div>
-            <div class="sc-col">
-                <div class="sc-box sc-infra">Kafka<small>atlaspay.orders ×16 · atlaspay.dlq</small></div>
-                <div class="sc-box sc-infra">PostgreSQL<small>source of truth</small></div>
-                <div class="sc-box sc-infra">Redis<small>cache-aside</small></div>
-            </div>
-        </div>
-        <p class="sc-sub">Saga: <code>reserve_inventory → process_payment → commit_inventory → confirm_order</code>. Design decisions: <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/001-kafka-boundary.md" target="_blank" rel="noopener">ADR 001 Kafka ack boundary</a>, <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/002-dlq-publication-state.md" target="_blank" rel="noopener">ADR 002 durable DLQ state</a>, <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/003-transient-vs-business-failures.md" target="_blank" rel="noopener">ADR 003 transient vs business failures</a>.</p>
-    </section>
-
-    <section class="sc-section" id="simulator">
-        <h2>Checkout simulator</h2>
-        <p class="sc-sub">When the backend runs locally (<code>make up</code>, then open <code>localhost:8080</code>), this panel places real orders and shows their persisted saga steps. On the hosted page it runs as a browser simulation.</p>
-
-    <div class="sc-panel sim-panel">
-    <header>
-        <div class="logo">
-            4 · Walk one order through the saga
-            <span id="mode-el" class="mode-badge">Selecting mode...</span>
-            <span id="store-id-el" style="color: var(--muted); font-size: 0.9rem; font-weight: normal; margin-left: 10px;"></span>
-        </div>
-        <div class="score-board">
-            <div>Captured: $<span id="revenue-el">0</span></div>
-            <div>Stock: <span id="inventory-el" style="color: var(--warning);">10</span></div>
-        </div>
-    </header>
-
-    <main>
-        <div class="pipeline-container">
-            <div class="node" id="node-order">
-                <h2>1. Order API</h2>
-                <p>Creates Order</p>
-            </div>
-            
-            <div class="connector">
-                <div class="packet" id="packet-1"></div>
-            </div>
-
-            <div class="node" id="node-inventory">
-                <h2>2. Inventory</h2>
-                <p>Reserves Stock</p>
-            </div>
-
-            <div class="connector">
-                <div class="packet" id="packet-2"></div>
-            </div>
-
-            <div class="node" id="node-payment">
-                <h2>3. Payment</h2>
-                <p>Charges Card</p>
-            </div>
-        </div>
-
-        <div class="explanation">
-            <h3>What this demonstrates</h3>
-            <p>Place an order and watch it reserve stock, then charge the card. Turn on "Decline payments" and the saga compensates: the reservation is released and nothing is captured.</p>
-        </div>
-
-        <div class="controls">
-            <div class="control-group">
-                <h3>Orders</h3>
-                <button id="restock-button" class="btn-restock" onclick="restock()">Restock +10</button>
-                <button id="checkout-button" onclick="buyConsole(false)">Place an order</button>
-                <button id="retry-button" onclick="retryBackend()" hidden>Retry Backend</button>
-                <button id="simulation-button" onclick="activateDemoMode()" hidden>Use Browser Simulation</button>
-            </div>
-            <div class="control-group">
-                <h3>Conditions</h3>
-                <div class="toggles">
-                    <div class="toggle-row">
-                        <span>Continuous orders (one every 3 s)</span>
-                        <label class="switch">
-                            <input type="checkbox" id="bot-toggle">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-                    <div class="toggle-row">
-                        <span style="color: var(--danger);">Decline payments</span>
-                        <label class="switch">
-                            <input type="checkbox" id="glitch-toggle" class="glitch">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="explanation" id="backend-result" hidden aria-live="polite">
-            <h3>Persisted backend result</h3>
-            <p id="order-result"></p>
-            <ul id="saga-steps"></ul>
-            <button id="refresh-order-button" onclick="refreshBackendOrder()">Refresh This Order</button>
-        </div>
-        <div id="terminal">
-            <div>[System] Initializing checkout simulator...</div>
-        </div>
-    </main>
+        <div id="lanes" class="lanes" aria-hidden="true"></div>
+        <ol id="steps" class="steps" aria-labelledby="trace-title"></ol>
+      </div>
+      <noscript><p>The simulator needs JavaScript. The same schedules run in <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/sim">the test suite</a>.</p></noscript>
     </div>
-    </section>
+  </div>
+</section>
 
-    <footer class="sc-footer">
-        <div>
-            <h4>AtlasPay</h4>
-            <p>A Go checkout backend built to stay correct under duplicates, races and crashes. MIT licensed.</p>
-            <p style="margin-top:10px">By <a href="https://github.com/Falcon-J" target="_blank" rel="noopener">Omkar Jawalikar</a> · <a href="https://www.linkedin.com/in/omkar-jawalikar/" target="_blank" rel="noopener">LinkedIn</a></p>
-        </div>
-        <div>
-            <h4>Read the code</h4>
-            <ul>
-                <li><a href="https://github.com/Falcon-J/AtlasPay#readme" target="_blank" rel="noopener">README and quick start</a></li>
-                <li><a href="https://github.com/Falcon-J/AtlasPay/tree/main/docs/adr" target="_blank" rel="noopener">Architecture decision records</a></li>
-                <li><a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/architecture.md" target="_blank" rel="noopener">Architecture notes</a></li>
-            </ul>
-        </div>
-        <div>
-            <h4>Check the evidence</h4>
-            <ul>
-                <li><a href="https://github.com/Falcon-J/AtlasPay/tree/main/docs/evidence" target="_blank" rel="noopener">Recorded test and smoke runs</a></li>
-                <li><a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/PERFORMANCE_RESULTS.md" target="_blank" rel="noopener">Performance results</a></li>
-                <li><a href="https://github.com/Falcon-J/AtlasPay/actions/workflows/ci.yml" target="_blank" rel="noopener">CI runs</a></li>
-            </ul>
-        </div>
-    </footer>
+<section class="band split">
+  <div class="cols">
+    <h2>What is real here, and what is a model</h2>
+    <div class="prose">
+      <p>The <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/order">order</a>, <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/inventory">inventory</a> and <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/payment">payment</a> services and the <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/common/saga">saga orchestrator</a> are the same packages the servers run, compiled to WebAssembly without their HTTP and SQL files.</p>
+      <p>PostgreSQL, Kafka, the network and the card processor are <a href="https://github.com/Falcon-J/AtlasPay/tree/main/internal/sim">small models</a>. Every database and network call hands control to a scheduler driven by a seed, so any failure can be replayed exactly. One set of tests runs against both the modelled stores and real PostgreSQL to keep them in agreement.</p>
+      <p>A simulator only finds faults it can express. Partitions between database replicas, clock skew and slow disks are not modelled.</p>
+    </div>
+  </div>
+</section>
 
-    <script>
-        const configuredApiBase = typeof window.ATLASPAY_API_BASE_URL === 'string'
-            ? window.ATLASPAY_API_BASE_URL.trim().replace(/\/+$/, '')
-            : '';
-        const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-        const API_BASE = configuredApiBase || (isLocalHost ? 'http://localhost:8080' : '');
+<section class="band split">
+  <div class="cols">
+    <h2>Bugs fixed while building this</h2>
+    <ul class="bugs">
+      <li><h3>Opposite baskets deadlocked, and customers were told “insufficient stock”</h3>
+        <p>Two orders listing the same items in a different order locked rows in a different order. In a PostgreSQL stress test, 381 of 400 reservations failed with plenty in stock. Rows are now locked in SKU order, and a database error is never reported as a stock answer.</p></li>
+      <li><h3>One sale could deduct stock twice</h3>
+        <p>After a Kafka rebalance two workers can finish the same order together. Both read “reserved”, both deducted: 49 times out of 50. The reservation’s status change now decides who deducts.</p></li>
+      <li><h3>A cancelled order could keep the customer’s money</h3>
+        <p>Cancel was allowed after the charge, with no refund. Cancel and checkout now compete for one status change, and only one can win.</p></li>
+      <li><h3>A slow worker could reopen a finished checkout</h3>
+        <p>Found by the simulator, not by review. A late progress update overwrote “completed” with “running”, and recovery then requeued the order forever. Finished is now final.</p></li>
+      <li><h3>An order could be lost before anyone claimed it</h3>
+        <p>Also found by the simulator, in the recovery code written to fix stuck orders: three database errors in a row, before the first claim, and nothing would ever retry it.</p></li>
+    </ul>
+  </div>
+</section>
 
-        let jwtToken = null;
-        let storeId = "";
-        let normalSku = "";
-        let glitchSku = "";
-        let inventoryCount = 10;
-        let revenue = 0;
-        let isProcessing = false;
-        let activeClient = null;
-        let activeMode = "";
-        let demoOrderSequence = 0;
-        let lastBackendOrderId = null;
-        let backendOrderPending = false;
-        let submissionUnknown = false;
+<section class="band split">
+  <div class="cols">
+    <h2>Choices, and what they cost</h2>
+    <ul class="bugs">
+      <li><h3>A saga instead of one distributed transaction</h3>
+        <p>No service holds locks while it waits for another. The cost is that an order can be visibly in progress, and every step must be safe to run twice. <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/architecture.md">Architecture</a></p></li>
+      <li><h3>A timeout is not a decline</h3>
+        <p>If the payment service goes quiet, stock stays held and the order waits. The cost is stock tied up during an outage. The alternative is selling something a customer already paid for. <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/003-transient-vs-business-failures.md">ADR 003</a></p></li>
+      <li><h3>Simulate schedules, as well as test on real services</h3>
+        <p>CI also kills real containers, but that covers a handful of timings. The cost of the simulator is a model that has to be kept honest. <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/adr/004-deterministic-simulation.md">ADR 004</a></p></li>
+    </ul>
+  </div>
+</section>
 
-        const term = document.getElementById('terminal');
-        function log(msg, type='info') {
-            const div = document.createElement('div');
-            div.className = `log-${type}`;
-            div.textContent = msg;
-            term.appendChild(div);
-            term.scrollTop = term.scrollHeight;
-        }
+<section class="band split">
+  <div class="cols">
+    <h2>Measured locally, August 2026</h2>
+    <div>
+      <table>
+        <thead><tr><th scope="col">Load</th><th scope="col">Finished</th><th scope="col">Slowest 5% took over</th></tr></thead>
+        <tbody>
+          <tr><td>1,000 orders/min for 10 s</td><td>167 of 167</td><td>0.52 s</td></tr>
+          <tr><td>12,500 orders/min for 5 s</td><td>1,041 of 1,041</td><td>32 s</td></tr>
+        </tbody>
+      </table>
+      <p class="prose">The second row is a queue draining, not capacity. These runs are local Docker Compose with a simulated card processor, and predate the locking changes above. <a href="https://github.com/Falcon-J/AtlasPay/blob/main/docs/PERFORMANCE_RESULTS.md">Method and raw output</a></p>
+    </div>
+  </div>
+</section>
 
-        async function fetchWithTimeout(url, options = {}, timeoutMs = 1500) {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), timeoutMs);
-            try {
-                return await fetch(url, { ...options, signal: controller.signal });
-            } finally {
-                clearTimeout(timeout);
-            }
-        }
+<section class="band split">
+  <div class="cols">
+    <h2>Run the whole thing</h2>
+    <div>
+      <pre tabindex="0" role="region" aria-label="Commands"><code>git clone https://github.com/Falcon-J/AtlasPay
+cd AtlasPay
+make up      # four Go services, PostgreSQL, Kafka, Redis
+make sim     # 100,000 fault schedules
+make smoke   # kill real containers mid-checkout</code></pre>
+      <p class="prose">Then open <code>localhost:8080/console.html</code> to place real orders.</p>
+    </div>
+  </div>
+</section>
+</main>
 
-        async function request(path, options = {}) {
-            const response = await fetchWithTimeout(`${API_BASE}${path}`, options, 3000);
-            if (!response.ok) {
-                const error = new Error(`${options.method || 'GET'} ${path} returned ${response.status}`);
-                error.status = response.status;
-                throw error;
-            }
-            return response.status === 204 ? null : response.json();
-        }
-
-        const apiClient = {
-            async health() {
-                const response = await fetchWithTimeout(`${API_BASE}/health`);
-                if (!response.ok) throw new Error(`Health check returned ${response.status}`);
-            },
-            async init() {
-                const email = `tycoon-${Date.now()}@atlaspay.local`;
-                const pass = "Password123";
-
-                await request('/api/auth/register', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ email, password: pass, first_name: "Store", last_name: "Owner" })
-                });
-
-                const login = await request('/api/auth/login', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ email, password: pass })
-                });
-
-                if (!login?.data?.access_token) throw new Error('Login response did not include an access token');
-                jwtToken = login.data.access_token;
-                storeId = login.data.user?.id?.substring(0, 8) || "LIVE";
-                normalSku = "LAPTOP-001";
-                glitchSku = "FAIL-PAYMENT-001";
-                document.getElementById('store-id-el').textContent = `[Store ID: ${storeId}]`;
-                inventoryCount = await this.stock();
-            },
-            async checkout(paymentShouldFail) {
-                backendOrderPending = true;
-                submissionUnknown = true;
-                lastBackendOrderId = null;
-                document.getElementById('checkout-button').disabled = true;
-                let created;
-                try {
-                    created = await request('/api/orders', {
-                        method: 'POST',
-                        headers: authHeaders(),
-                        body: JSON.stringify({
-                            items: [{ sku: paymentShouldFail ? glitchSku : normalSku, quantity: 1 }]
-                        })
-                    });
-                    if (!created?.data?.order?.id) throw new Error('Order response did not include an ID');
-                } catch (error) {
-                    if (error.status >= 400 && error.status < 500) {
-                        submissionUnknown = false;
-                        backendOrderPending = false;
-                    } else {
-                        document.getElementById('backend-result').hidden = false;
-                        document.getElementById('order-result').textContent = 'Checkout outcome unknown. The backend may have accepted this order. Inspect your orders before submitting again.';
-                        document.getElementById('saga-steps').replaceChildren();
-                        document.getElementById('refresh-order-button').hidden = true;
-                    }
-                    throw error;
-                }
-                submissionUnknown = false;
-                lastBackendOrderId = created.data.order.id;
-                renderBackendResult(created.data.order, null);
-                return this.waitForOrder(lastBackendOrderId);
-            },
-            async waitForOrder(orderId) {
-                for (let attempt = 0; attempt < 120; attempt++) {
-                    const result = await this.readOrder(orderId);
-                    if (['completed', 'compensated'].includes(result.saga?.status)) return result;
-                    await sleep(500);
-                }
-                log('[System] Order is still pending or requires recovery. Refresh this order; do not submit a replacement.', 'warn');
-            },
-            async readOrder(orderId) {
-                const response = await request(`/api/orders/${encodeURIComponent(orderId)}`, { headers: authHeaders() });
-                let saga = null;
-                try {
-                    const state = await request(`/api/orders/${encodeURIComponent(orderId)}/saga`, { headers: authHeaders() });
-                    saga = state.data;
-                } catch (error) {
-                    if (error.status !== 404) throw error;
-                }
-                renderBackendResult(response.data.order, saga);
-                return { order: response.data.order, saga };
-            },
-            async stock() {
-                const data = await request(`/api/inventory/${normalSku}`, {
-                    headers: { 'Authorization': `Bearer ${jwtToken}` }
-                });
-                return data.data.item.quantity - data.data.item.reserved_qty;
-            }
-        };
-
-        const simulatorClient = {
-            async init() {
-                document.getElementById('store-id-el').textContent = "[Browser simulation]";
-            },
-            async checkout(paymentShouldFail) {
-                demoOrderSequence++;
-                return {
-                    orderId: `DEMO-${String(demoOrderSequence).padStart(3, '0')}`,
-                    paymentFailed: paymentShouldFail
-                };
-            },
-            async restock() {
-                return 10;
-            },
-            async stock() {
-                return inventoryCount;
-            }
-        };
-
-        function authHeaders() {
-            return {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${jwtToken}`
-            };
-        }
-
-        async function activateDemoMode() {
-            if (isProcessing) return;
-            inventoryCount = 10;
-            revenue = 0;
-            document.getElementById('backend-result').hidden = true;
-            document.getElementById('checkout-button').disabled = false;
-            document.getElementById('retry-button').hidden = !API_BASE;
-            document.getElementById('simulation-button').hidden = true;
-            document.getElementById('restock-button').disabled = false;
-            activeMode = "demo";
-            activeClient = simulatorClient;
-            await simulatorClient.init();
-            const badge = document.getElementById('mode-el');
-            badge.textContent = "Demo Simulation Mode";
-            badge.className = "mode-badge";
-            log("[System] Browser simulation selected. Outcomes below are simulated.", 'warn');
-            log("[System] Browser simulation visualizes saga behavior; it does not run Kafka, PostgreSQL, or Redis.", 'info');
-            log("[System] Run Docker Compose locally to test Kafka/PostgreSQL/Redis behavior.", 'info');
-            updateUI();
-        }
-
-        async function activateLiveMode() {
-            await apiClient.health();
-            if (jwtToken) inventoryCount = await apiClient.stock();
-            else await apiClient.init();
-            document.getElementById('restock-button').disabled = true;
-            document.getElementById('restock-button').title = "Inventory is seeded by an operator in backend mode.";
-            activeMode = "live";
-            activeClient = apiClient;
-            document.getElementById('store-id-el').textContent = `[Store ID: ${storeId}]`;
-            document.getElementById('checkout-button').disabled = backendOrderPending;
-            document.getElementById('retry-button').hidden = true;
-            document.getElementById('simulation-button').hidden = true;
-            const badge = document.getElementById('mode-el');
-            badge.textContent = "Backend connected";
-            badge.className = "mode-badge live";
-            log(`[System] Live backend connected at ${API_BASE}.`, 'success');
-            log("[System] Backend inventory uses operator-seeded LAPTOP-001 and FAIL-PAYMENT-001. Ask an operator to restock.", 'info');
-            updateUI();
-        }
-
-        async function init() {
-            if (!API_BASE) {
-                await activateDemoMode();
-                return;
-            }
-            try {
-                await activateLiveMode();
-            } catch (error) {
-                backendUnavailable(error);
-            }
-        }
-
-        function updateUI() {
-            document.getElementById('inventory-el').textContent = inventoryCount;
-            document.getElementById('revenue-el').textContent = activeMode === 'demo' ? revenue : '—';
-        }
-
-        async function fetchGlobalStock() {
-            if (activeMode !== "live" || !jwtToken || !normalSku || isProcessing) return;
-            try {
-                const available = await apiClient.stock();
-                if (activeMode !== 'live' || isProcessing) return;
-                if (inventoryCount !== available) {
-                    inventoryCount = available;
-                    updateUI();
-                }
-            } catch (error) {
-                if (activeMode !== 'live' || isProcessing) return;
-                backendUnavailable(error);
-            }
-        }
-
-        function backendUnavailable(error) {
-            activeMode = 'offline';
-            activeClient = null;
-            document.getElementById('mode-el').textContent = 'Backend unavailable';
-            document.getElementById('mode-el').className = 'mode-badge';
-            document.getElementById('checkout-button').disabled = true;
-            document.getElementById('restock-button').disabled = true;
-            document.getElementById('retry-button').hidden = false;
-            document.getElementById('simulation-button').hidden = false;
-            log(`[System] Backend request failed: ${error.message}. No simulation was run.`, 'fail');
-            updateUI();
-        }
-
-        async function retryBackend() {
-            if (isProcessing || !API_BASE) return;
-            isProcessing = true;
-            try {
-                await activateLiveMode();
-                if (lastBackendOrderId) await apiClient.waitForOrder(lastBackendOrderId);
-                if (submissionUnknown) {
-                    document.getElementById('backend-result').hidden = false;
-                    log('[System] Connection restored, but checkout outcome remains unknown. Inspect your orders before submitting again.', 'warn');
-                }
-            } catch (error) { backendUnavailable(error); }
-            finally { isProcessing = false; }
-        }
-
-        function renderBackendResult(order, saga) {
-            backendOrderPending = !['completed', 'compensated'].includes(saga?.status);
-            document.getElementById('checkout-button').disabled = backendOrderPending;
-            document.getElementById('backend-result').hidden = false;
-            document.getElementById('refresh-order-button').hidden = false;
-            document.getElementById('order-result').textContent = `Order ${order.id} · ${order.status} · ${order.currency} ${(order.total_cents / 100).toFixed(2)} · Saga ${saga?.status || 'not started'}`;
-            const steps = document.getElementById('saga-steps');
-            steps.replaceChildren();
-            for (const step of saga?.step_logs || []) {
-                const item = document.createElement('li');
-                item.textContent = `${step.step_name}: ${step.status}${step.error ? ` (${step.error})` : ''}`;
-                steps.appendChild(item);
-            }
-        }
-
-        async function refreshBackendOrder() {
-            if (isProcessing || !lastBackendOrderId || activeMode !== 'live') return;
-            isProcessing = true;
-            try {
-                await apiClient.waitForOrder(lastBackendOrderId);
-                inventoryCount = await apiClient.stock();
-                updateUI();
-            } catch (error) { backendUnavailable(error); }
-            finally { isProcessing = false; }
-        }
-
-        const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-        async function runSagaAnimation(result) {
-            isProcessing = true;
-            const nOrder = document.getElementById('node-order');
-            const nInv = document.getElementById('node-inventory');
-            const nPay = document.getElementById('node-payment');
-            const p1 = document.getElementById('packet-1');
-            const p2 = document.getElementById('packet-2');
-
-            [nOrder, nInv, nPay].forEach(n => n.className = 'node');
-
-            nOrder.classList.add('active');
-            log(`SAGA: Order Created${result.orderId ? ` (${result.orderId})` : ''}`, 'info');
-            await sleep(400);
-
-            p1.style.animation = "packetMoveForward 0.6s linear forwards";
-            await sleep(600);
-            p1.style.animation = "none";
-            nOrder.classList.remove('active');
-            nInv.classList.add('active');
-            log("SAGA: Inventory Reserved", 'info');
-
-            inventoryCount--;
-            updateUI();
-            await sleep(400);
-
-            p2.style.animation = "packetMoveForward 0.6s linear forwards";
-            await sleep(600);
-            p2.style.animation = "none";
-            nInv.classList.remove('active');
-
-            if (result.paymentFailed) {
-                nPay.classList.add('error');
-                log("SAGA: Payment FAILED (injected failure)", 'fail');
-                await sleep(800);
-
-                log("SAGA: Triggering inventory compensation", 'warn');
-                p2.style.animation = "packetMoveBackward 0.6s linear forwards";
-                await sleep(600);
-                p2.style.animation = "none";
-                nPay.classList.remove('error');
-                nInv.classList.add('active');
-                log("SAGA: Inventory Released (Compensation)", 'warn');
-
-                inventoryCount++;
-                updateUI();
-                log("SAGA: Revenue unchanged because payment did not complete", 'warn');
-                await sleep(600);
-                nInv.classList.remove('active');
-            } else {
-                nPay.classList.add('success');
-                log("SAGA: Payment Charged", 'success');
-                log("SAGA: Inventory reservation committed", 'success');
-
-                revenue += 499;
-                updateUI();
-                await sleep(800);
-                nPay.classList.remove('success');
-            }
-
-            isProcessing = false;
-        }
-
-        async function buyConsole(isBot = false) {
-            if (!activeClient || isProcessing || (activeMode === 'live' && backendOrderPending)) return;
-            if (inventoryCount <= 0) {
-                log("[System] Checkout rejected: no inventory available.", "fail");
-                return;
-            }
-
-            const isGlitch = document.getElementById('glitch-toggle').checked;
-            const backendCheckout = activeMode === 'live';
-            isProcessing = true;
-            try {
-                const result = await activeClient.checkout(isGlitch);
-                if (backendCheckout) {
-                    inventoryCount = await apiClient.stock();
-                    updateUI();
-                } else {
-                    await runSagaAnimation(result);
-                }
-            } catch (error) {
-                if (backendCheckout) {
-                    backendUnavailable(error);
-                } else {
-                    log("[System] Checkout simulation failed.", "fail");
-                }
-            } finally { isProcessing = false; }
-        }
-
-        async function restock() {
-            if (!activeClient || isProcessing || activeMode === "live") return;
-
-            try {
-                inventoryCount += await activeClient.restock();
-                updateUI();
-                log("[System] Inventory seeded with 10 units.", "success");
-            } catch (error) {
-                log("[System] Inventory restock failed.", "fail");
-            }
-        }
-
-        setInterval(() => {
-            if(document.getElementById('bot-toggle').checked) {
-                if (inventoryCount > 0 && !isProcessing) {
-                    buyConsole(true);
-                }
-            }
-        }, 3000);
-
-        setInterval(fetchGlobalStock, 1500);
-
-        init();
-    </script>
-    <script>
-        // Showcase visualizations. Kept separate from the checkout simulator script above.
-        const scSleep = ms => new Promise(r => setTimeout(r, ms));
-        const scBusy = {};
-        function scDots(id) {
-            const el = document.getElementById(id);
-            el.replaceChildren(...Array.from({ length: 64 }, () => document.createElement('i')));
-            return [...el.children];
-        }
-        async function scRace() {
-            if (scBusy.race) return; scBusy.race = true;
-            const naive = scDots('sc-naive'), atlas = scDots('sc-atlas');
-            document.getElementById('sc-naive-result').textContent = 'running…';
-            document.getElementById('sc-atlas-result').textContent = 'running…';
-            // Illustrative timing: retries land across ~40 ms and a SELECT-then-INSERT round trip takes ~3 ms,
-            // so only requests whose SELECT runs before the first INSERT commits slip through.
-            const reqs = Array.from({ length: 64 }, (_, i) => ({ i, at: Math.random() * 40 })).sort((a, b) => a.at - b.at);
-            const firstCommit = Math.max(reqs[0].at + 3, reqs[2].at + 0.01);
-            let charges = 0;
-            for (const r of reqs) {
-                await scSleep(18);
-                const dup = r.at < firstCommit; // naive: the SELECT ran before the first INSERT committed
-                if (dup) charges++;
-                naive[r.i].className = dup ? 'charge' : 'replay';
-                atlas[r.i].className = r === reqs[0] ? 'first' : 'replay';
-            }
-            document.getElementById('sc-naive-result').innerHTML = `<span style="color:var(--danger)">${charges} charges</span> for one purchase, ${64 - charges} replays`;
-            document.getElementById('sc-atlas-result').innerHTML = `<span style="color:var(--success)">1 charge</span>, 63 idempotent replays`;
-            scBusy.race = false;
-        }
-        async function scPlay(id, lines) {
-            if (scBusy[id]) return; scBusy[id] = true;
-            const el = document.getElementById(id); el.replaceChildren();
-            for (const [cls, text, wait] of lines) {
-                const li = document.createElement('li'); li.className = cls; li.textContent = text; el.appendChild(li);
-                await scSleep(wait ?? 550);
-            }
-            scBusy[id] = false;
-        }
-        function scCrash() {
-            scPlay('sc-crash', [
-                ['info', 'worker-3 consumes order.created (partition 7, offset 1042)'],
-                ['info', 'claim saga lease: saga_claims(order, event) → running, expires +2m'],
-                ['ok', 'reserve_inventory ✓  (row lock, 1 reservation)'],
-                ['warn', 'process_payment … payments row inserted, status = processing'],
-                ['bad', 'SIGKILL worker-3: offset 1042 never committed', 900],
-                ['info', 'consumer group rebalances; worker-9 receives offset 1042 again'],
-                ['info', 'claim saga lease: same event id → claim granted'],
-                ['ok', 'reserve_inventory ✓  unique (order_id, sku) → existing reservation reused'],
-                ['ok', 'process_payment ✓  same idempotency key → processing payment resumed, not duplicated'],
-                ['ok', 'commit_inventory ✓   confirm_order ✓'],
-                ['done', 'Converged: 1 reservation · 1 payment · order confirmed · offset committed'],
-            ]);
-        }
-        function scPolicy(kind) {
-            const common = [['ok', 'reserve_inventory ✓  stock held for this order']];
-            scPlay('sc-policy', kind === 'declined' ? [
-                ...common,
-                ['bad', 'process_payment → 402 Payment declined (business answer)'],
-                ['warn', 'compensate: release_inventory ✓ (reserved_qty restored)'],
-                ['done', 'Order failed cleanly. Customer not charged, stock available again.'],
-            ] : [
-                ...common,
-                ['warn', 'process_payment → 503 timeout: outcome UNKNOWN'],
-                ['warn', 'retry in 200 ms → 503'], ['warn', 'retry in 400 ms → 503'], ['warn', 'retry in 800 ms → 503'],
-                ['bad', 'retry budget spent → saga SUSPENDED (no compensation, stock still held)', 900],
-                ['info', 'Kafka redelivers the event after payment recovers'],
-                ['ok', 'process_payment ✓  same idempotency key'],
-                ['done', 'Order confirmed. Stock was never released while the charge was in doubt.'],
-            ]);
-        }
-        scRace(); scCrash(); scPolicy('timeout');
-    </script>
+<footer class="band foot">
+  <p>Built by <a href="https://github.com/Falcon-J">Omkar Jawalikar</a>. MIT licensed. Cards, customers and consoles are simulated.</p>
+</footer>
+<script src="lab.js"></script>
 </body>
 </html>

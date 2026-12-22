@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const html = fs.readFileSync(`${__dirname}/index.html`, 'utf8');
+const html = fs.readFileSync(`${__dirname}/console.html`, 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\s*init\(\);\s*$/, '');
 
 function fixture({ hostname = 'localhost', offline = false, states = ['completed'], sagaError = 0, losePost = false, postStatus = 200, invalidPost = false } = {}) {
@@ -18,7 +18,7 @@ function fixture({ hostname = 'localhost', offline = false, states = ['completed
     const context = vm.createContext({
         window: { location: { hostname } },
         document: { getElementById: element, createElement: () => ({}) },
-        URLSearchParams, AbortController, setTimeout(fn, ms) { if (ms < 1000) queueMicrotask(fn); }, clearTimeout() {}, setInterval() {},
+        crypto, URLSearchParams, AbortController, setTimeout(fn, ms) { if (ms < 1000) queueMicrotask(fn); }, clearTimeout() {}, setInterval() {},
         fetch: async (url, options = {}) => {
             calls.push({ url, options });
             if (offline) throw new Error('Connection refused');
@@ -51,6 +51,7 @@ function fixture({ hostname = 'localhost', offline = false, states = ['completed
     await live.run('buyConsole()');
     assert.match(live.element('order-result').textContent, /order-1.*USD 73.*Saga completed/);
     assert.equal(live.element('saga-steps').children[0].textContent, 'ReserveInventory: completed');
+    assert.ok(live.calls.find(call => call.url.endsWith('/api/orders')).options.headers['Idempotency-Key'], 'Checkout must be safe to retry');
     assert.equal(live.run('revenue'), 0, 'Backend must not invent fixed simulation revenue');
     assert.equal(live.run('inventoryCount'), 10, 'Backend stock comes from API, not animation');
     assert.ok(live.calls.filter(call => call.url.endsWith('/saga')).length >= 3);

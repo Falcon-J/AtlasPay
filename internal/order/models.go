@@ -1,6 +1,10 @@
 package order
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
 	"time"
 )
 
@@ -8,13 +12,16 @@ import (
 type OrderStatus string
 
 const (
-	StatusPending   OrderStatus = "pending"
-	StatusConfirmed OrderStatus = "confirmed"
-	StatusPaid      OrderStatus = "paid"
-	StatusShipped   OrderStatus = "shipped"
-	StatusDelivered OrderStatus = "delivered"
-	StatusCancelled OrderStatus = "cancelled"
-	StatusFailed    OrderStatus = "failed"
+	StatusPending OrderStatus = "pending"
+	// StatusProcessing means a worker has started checkout. The customer can
+	// no longer cancel, because the card may already have been charged.
+	StatusProcessing OrderStatus = "processing"
+	StatusConfirmed  OrderStatus = "confirmed"
+	StatusPaid       OrderStatus = "paid"
+	StatusShipped    OrderStatus = "shipped"
+	StatusDelivered  OrderStatus = "delivered"
+	StatusCancelled  OrderStatus = "cancelled"
+	StatusFailed     OrderStatus = "failed"
 )
 
 // Order represents an order in the system
@@ -27,6 +34,9 @@ type Order struct {
 	Items      []OrderItem `json:"items" db:"-"`
 	CreatedAt  time.Time   `json:"created_at" db:"created_at"`
 	UpdatedAt  time.Time   `json:"updated_at" db:"updated_at"`
+
+	IdempotencyKey string `json:"-" db:"idempotency_key"`
+	RequestHash    string `json:"-" db:"request_hash"`
 }
 
 // OrderItem represents an item in an order
@@ -43,6 +53,9 @@ type OrderItem struct {
 // CreateOrderRequest represents order creation request
 type CreateOrderRequest struct {
 	Items []CreateOrderItemRequest `json:"items" validate:"required,min=1"`
+	// IdempotencyKey comes from the Idempotency-Key header. Repeating a request
+	// with the same key returns the original order.
+	IdempotencyKey string `json:"-"`
 }
 
 // CreateOrderItemRequest represents an item in order creation
@@ -72,29 +85,33 @@ type OrderFilter struct {
 	PageSize int
 }
 
-// ValidTransitions defines valid status transitions
-var ValidTransitions = map[OrderStatus][]OrderStatus{
-	StatusPending:   {StatusConfirmed, StatusCancelled, StatusFailed},
-	StatusConfirmed: {StatusPaid, StatusCancelled, StatusFailed},
-	StatusPaid:      {StatusShipped, StatusCancelled},
-	StatusShipped:   {StatusDelivered},
-	StatusDelivered: {},
-	StatusCancelled: {},
-	StatusFailed:    {StatusPending}, // Allow retry
+// MaxLineQuantity bounds one line so totals stay far from integer overflow.
+const MaxLineQuantity = 10000
+
+// merged sums repeated SKUs, keeping first-seen order.
+func (r *CreateOrderRequest) merged() []CreateOrderItemRequest {
+	index := make(map[string]int, len(r.Items))
+	lines := make([]CreateOrderItemRequest, 0, len(r.Items))
+	for _, item := range r.Items {
+		if i, seen := index[item.SKU]; seen {
+			lines[i].Quantity += item.Quantity
+			continue
+		}
+		index[item.SKU] = len(lines)
+		lines = append(lines, item)
+	}
+	return lines
 }
 
-// CanTransitionTo checks if the order can transition to a new status
-func (o *Order) CanTransitionTo(newStatus OrderStatus) bool {
-	validStatuses, exists := ValidTransitions[o.Status]
-	if !exists {
-		return false
+// hashLines identifies a basket regardless of line order.
+func hashLines(lines []CreateOrderItemRequest) string {
+	sorted := append([]CreateOrderItemRequest(nil), lines...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].SKU < sorted[j].SKU })
+	h := sha256.New()
+	for _, line := range sorted {
+		fmt.Fprintf(h, "%q %d\n", line.SKU, line.Quantity)
 	}
-	for _, status := range validStatuses {
-		if status == newStatus {
-			return true
-		}
-	}
-	return false
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // CalculateTotal recomputes every line total and the order total in integer

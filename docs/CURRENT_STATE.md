@@ -21,13 +21,19 @@ evidence.
   durable saga state, and DLQ path; the gateway calls its private HTTP
   contract. PostgreSQL and Redis remain shared during extraction.
 - PostgreSQL persistence for users, orders, payments, inventory, reservations, saga logs, and dead-letter events.
-- Redis cache-aside reads for order and inventory lookups.
+- Redis cache-aside reads for inventory lookups. Orders are always read from
+  PostgreSQL, because a stale order status is worse than a slower read.
 - Saga-style checkout workflow with inventory reservation, payment processing, inventory commit, order confirmation, and compensation on payment failure.
 - Payment idempotency through `idempotency_key` and a unique database constraint.
   Replays return the stored outcome (a declined payment stays declined), a
   `processing` payment left by a crash is resumed, and status changes and
   refunds are compare-and-set updates. See ADR 003.
-- Transient step failures (5xx, timeouts) are retried with backoff and then
+- `Idempotency-Key` on `POST /api/orders`: a retry returns the first order, and
+  reusing a key for a different basket returns 409.
+- A recovery loop that requeues sagas whose worker stopped and orders whose
+  event was never claimed.
+- A deterministic fault simulator over the real service code. See ADR 004.
+- Transient step failures (5xx, timeouts, anything unrecognised) are retried with backoff and then
   suspend the saga instead of compensating, so an unknown payment outcome
   never releases stock.
 - Money is stored and computed as `int64` cents; order lines are priced from
@@ -74,6 +80,5 @@ evidence.
 - Benchmark the configured 16-partition/16-worker Kafka path for completed-checkout throughput.
 - Extract Gateway/Auth into an independently deployed process with the same
   contract/restart evidence used for the three bounded contexts.
-- Add integration tests against real PostgreSQL, Redis, and Kafka containers.
 - Add OpenTelemetry tracing for request, event, and saga step spans.
 - Capture k6 and Kubernetes validation outputs under `docs/`.

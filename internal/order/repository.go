@@ -1,3 +1,5 @@
+//go:build !js
+
 package order
 
 import (
@@ -6,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/atlaspay/platform/internal/common/cache"
 	"github.com/atlaspay/platform/internal/common/saga"
 	"github.com/atlaspay/platform/pkg/events"
 	"github.com/google/uuid"
@@ -14,96 +15,104 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const (
-	orderCachePrefix = "order:"
-	orderCacheTTL    = 5 * time.Minute
-)
-
-// Repository handles order data persistence
+// Repository handles order data persistence. Orders are not cached: the status
+// column drives checkout, and a stale status is worse than a primary-key read.
 type Repository struct {
-	db    *pgxpool.Pool
-	cache *cache.RedisCache
+	db *pgxpool.Pool
 }
 
 // NewRepository creates a new order repository
-func NewRepository(db *pgxpool.Pool, cache *cache.RedisCache) *Repository {
-	return &Repository{db: db, cache: cache}
+func NewRepository(db *pgxpool.Pool) *Repository {
+	return &Repository{db: db}
 }
 
-// Create creates a new order with items and, when provided, its outbox event
-// in the same PostgreSQL transaction.
-func (r *Repository) Create(ctx context.Context, order *Order, event *events.Event) error {
+const orderColumns = `id, user_id, status, total_cents, currency, COALESCE(idempotency_key, ''), COALESCE(request_hash, ''), created_at, updated_at`
+
+func scanOrder(row pgx.Row) (*Order, error) {
+	o := &Order{}
+	err := row.Scan(&o.ID, &o.UserID, &o.Status, &o.TotalCents, &o.Currency, &o.IdempotencyKey, &o.RequestHash, &o.CreatedAt, &o.UpdatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// Create stores an order, its items and, when provided, its outbox event in
+// one transaction. If the user already used the idempotency key, nothing is
+// written and the original order is returned instead.
+func (r *Repository) Create(ctx context.Context, order *Order, event *events.Event) (*Order, error) {
 	if order.ID == "" {
 		order.ID = uuid.New().String()
 	}
 	order.Status = StatusPending
 	order.CreatedAt = time.Now()
-	order.UpdatedAt = time.Now()
+	order.UpdatedAt = order.CreatedAt
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
-	// Insert order
-	_, err = tx.Exec(ctx, `
-		INSERT INTO orders (id, user_id, status, total_cents, currency, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.CreatedAt, order.UpdatedAt)
+	// A concurrent request with the same key blocks here until the first one
+	// commits, then inserts nothing. NULL keys never conflict.
+	result, err := tx.Exec(ctx, `
+		INSERT INTO orders (id, user_id, status, total_cents, currency, idempotency_key, request_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), $8, $9)
+		ON CONFLICT (user_id, idempotency_key) DO NOTHING
+	`, order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.IdempotencyKey, order.RequestHash, order.CreatedAt, order.UpdatedAt)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if result.RowsAffected() == 0 {
+		original, err := scanOrder(tx.QueryRow(ctx, `
+			SELECT `+orderColumns+` FROM orders WHERE user_id = $1 AND idempotency_key = $2
+		`, order.UserID, order.IdempotencyKey))
+		if err != nil {
+			return nil, err
+		}
+		if original == nil {
+			return nil, fmt.Errorf("order for idempotency key disappeared")
+		}
+		original.Items, err = getOrderItems(ctx, tx, original.ID)
+		return original, err
 	}
 
-	// Insert items
 	for i := range order.Items {
-		order.Items[i].ID = uuid.New().String()
-		order.Items[i].OrderID = order.ID
-		order.Items[i].TotalCents = order.Items[i].UnitPriceCents * int64(order.Items[i].Quantity)
-
-		_, err = tx.Exec(ctx, `
+		item := &order.Items[i]
+		item.ID = uuid.New().String()
+		item.OrderID = order.ID
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO order_items (id, order_id, sku, name, quantity, unit_price_cents, total_cents)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, order.Items[i].ID, order.Items[i].OrderID, order.Items[i].SKU, order.Items[i].Name,
-			order.Items[i].Quantity, order.Items[i].UnitPriceCents, order.Items[i].TotalCents)
-		if err != nil {
-			return err
+		`, item.ID, item.OrderID, item.SKU, item.Name, item.Quantity, item.UnitPriceCents, item.TotalCents); err != nil {
+			return nil, err
 		}
 	}
 
 	if event != nil {
 		payload, err := json.Marshal(event)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		_, err = tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO outbox_events (id, topic, event_type, aggregate_id, payload, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6)
-		`, event.ID, events.TopicOrders, event.Type, event.AggregateID, payload, time.Now())
-		if err != nil {
-			return err
+		`, event.ID, events.TopicOrders, event.Type, event.AggregateID, payload, time.Now()); err != nil {
+			return nil, err
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-
-	// Cache the order
-	r.cacheOrder(ctx, order)
-	return nil
-}
-
-type pendingOutboxEvent struct {
-	ID      string
-	Topic   string
-	Payload []byte
+	return order, tx.Commit(ctx)
 }
 
 // ClaimPendingOutbox leases a batch so multiple application instances do not
 // publish the same event concurrently. A stale lease is reclaimable after a
 // publisher crash.
-func (r *Repository) ClaimPendingOutbox(ctx context.Context, limit int) ([]pendingOutboxEvent, error) {
+func (r *Repository) ClaimPendingOutbox(ctx context.Context, limit int) ([]OutboxEvent, error) {
 	rows, err := r.db.Query(ctx, `
 		WITH candidates AS (
 			SELECT id
@@ -126,9 +135,9 @@ func (r *Repository) ClaimPendingOutbox(ctx context.Context, limit int) ([]pendi
 	}
 	defer rows.Close()
 
-	var eventsToPublish []pendingOutboxEvent
+	var eventsToPublish []OutboxEvent
 	for rows.Next() {
-		var event pendingOutboxEvent
+		var event OutboxEvent
 		if err := rows.Scan(&event.ID, &event.Topic, &event.Payload); err != nil {
 			return nil, err
 		}
@@ -157,7 +166,8 @@ func (r *Repository) MarkOutboxFailed(ctx context.Context, id string, publishErr
 
 // ClaimSaga leases one order for one event. A retry of the same Kafka event
 // refreshes its lease; a different replay is ignored while the original saga
-// is active. Expired leases are reclaimable after a worker crash.
+// is active. Expired leases are reclaimable after a worker crash. A finished
+// saga can never be claimed again.
 func (r *Repository) ClaimSaga(ctx context.Context, orderID, eventID string) (bool, error) {
 	var claimedOrderID string
 	err := r.db.QueryRow(ctx, `
@@ -168,8 +178,9 @@ func (r *Repository) ClaimSaga(ctx context.Context, orderID, eventID string) (bo
 		    status = 'running',
 		    lease_expires_at = EXCLUDED.lease_expires_at,
 		    updated_at = EXCLUDED.updated_at
-		WHERE saga_claims.event_id = EXCLUDED.event_id
-		   OR saga_claims.lease_expires_at < CURRENT_TIMESTAMP
+		WHERE saga_claims.status NOT IN ('completed', 'compensated')
+		  AND (saga_claims.event_id = EXCLUDED.event_id
+		       OR saga_claims.lease_expires_at < CURRENT_TIMESTAMP)
 		RETURNING order_id
 	`, orderID, eventID).Scan(&claimedOrderID)
 	if err == pgx.ErrNoRows {
@@ -181,37 +192,55 @@ func (r *Repository) ClaimSaga(ctx context.Context, orderID, eventID string) (bo
 	return claimedOrderID == orderID, nil
 }
 
-// Observe persists the latest saga snapshot and step transition. The unique
-// identity makes a replay of the same transition harmless.
+// Observe persists the latest saga snapshot and renews the worker's lease in
+// one transaction. Two workers can run the same saga after a Kafka rebalance;
+// once either finishes it, late updates from the other are dropped so a
+// finished saga never looks unfinished.
 func (r *Repository) Observe(ctx context.Context, current *saga.Saga) error {
 	if len(current.StepLogs) == 0 {
 		return nil
 	}
-
 	payload, err := json.Marshal(current)
 	if err != nil {
 		return err
 	}
 	step := current.StepLogs[len(current.StepLogs)-1]
-	_, err = r.db.Exec(ctx, `
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var claimed saga.SagaStatus
+	err = tx.QueryRow(ctx, `SELECT status FROM saga_claims WHERE order_id = $1 FOR UPDATE`, current.ID).Scan(&claimed)
+	if err != nil && err != pgx.ErrNoRows {
+		return err
+	}
+	if claimed.Terminal() {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO saga_logs (id, saga_id, step_name, status, payload, error_message, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (saga_id, step_name, status) DO UPDATE
 		SET payload = EXCLUDED.payload,
 		    error_message = EXCLUDED.error_message,
 		    created_at = EXCLUDED.created_at
-	`, uuid.New().String(), current.ID, step.StepName, step.Status, payload, step.Error, time.Now())
-	if err != nil {
+	`, uuid.New().String(), current.ID, step.StepName, step.Status, payload, step.Error, time.Now()); err != nil {
 		return err
 	}
-	_, err = r.db.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE saga_claims
 		SET status = $2,
 		    lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '2 minutes',
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE order_id = $1
-	`, current.ID, current.Status)
-	return err
+	`, current.ID, current.Status); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // GetPersistedSaga returns the latest durable saga snapshot for an order.
@@ -238,86 +267,77 @@ func (r *Repository) GetPersistedSaga(ctx context.Context, sagaID string) (*saga
 	return current, true, nil
 }
 
-// GetByID retrieves an order by ID with Redis caching
+// GetByID retrieves an order with its items, or nil if it does not exist.
 func (r *Repository) GetByID(ctx context.Context, id string) (*Order, error) {
-	// Try cache first
-	if r.cache != nil {
-		var order Order
-		if err := r.cache.Get(ctx, orderCachePrefix+id, &order); err == nil {
-			// Fetch items separately (not cached for simplicity)
-			items, _ := r.getOrderItems(ctx, id)
-			order.Items = items
-			return &order, nil
-		}
+	order, err := scanOrder(r.db.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders WHERE id = $1`, id))
+	if err != nil || order == nil {
+		return nil, err
 	}
-
-	// Cache miss - query DB
-	order := &Order{}
-	err := r.db.QueryRow(ctx, `
-		SELECT id, user_id, status, total_cents, currency, created_at, updated_at
-		FROM orders WHERE id = $1
-	`, id).Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &order.CreatedAt, &order.UpdatedAt)
-
-	if err == pgx.ErrNoRows {
-		return nil, nil
-	}
+	order.Items, err = getOrderItems(ctx, r.db, id)
 	if err != nil {
 		return nil, err
 	}
-
-	// Get items
-	order.Items, err = r.getOrderItems(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-
-	// Cache for next time
-	r.cacheOrder(ctx, order)
 	return order, nil
 }
 
-func (r *Repository) getOrderItems(ctx context.Context, orderID string) ([]OrderItem, error) {
-	rows, err := r.db.Query(ctx, `
+type querier interface {
+	Query(ctx context.Context, sql string, args ...interface{}) (pgx.Rows, error)
+}
+
+func getOrderItems(ctx context.Context, db querier, orderID string) ([]OrderItem, error) {
+	rows, err := db.Query(ctx, `
 		SELECT id, order_id, sku, name, quantity, unit_price_cents, total_cents
 		FROM order_items WHERE order_id = $1
 	`, orderID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var items []OrderItem
-	for rows.Next() {
-		var item OrderItem
-		if err := rows.Scan(&item.ID, &item.OrderID, &item.SKU, &item.Name, &item.Quantity, &item.UnitPriceCents, &item.TotalCents); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, nil
+	return pgx.CollectRows(rows, pgx.RowToStructByName[OrderItem])
 }
 
-// UpdateStatus updates order status with state machine validation
-func (r *Repository) UpdateStatus(ctx context.Context, id string, newStatus OrderStatus) error {
-	order, err := r.GetByID(ctx, id)
-	if err != nil || order == nil {
-		return fmt.Errorf("order not found")
+// Transition moves an order to a new status only if it is still in one of the
+// from states. It reports false when another writer got there first.
+func (r *Repository) Transition(ctx context.Context, id string, from []OrderStatus, to OrderStatus) (bool, error) {
+	allowed := make([]string, len(from))
+	for i, status := range from {
+		allowed[i] = string(status)
 	}
-
-	if !order.CanTransitionTo(newStatus) {
-		return fmt.Errorf("invalid status transition from %s to %s", order.Status, newStatus)
-	}
-
-	_, err = r.db.Exec(ctx, `
-		UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3
-	`, newStatus, time.Now(), id)
+	result, err := r.db.Exec(ctx, `
+		UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1 AND status = ANY($4)
+	`, id, to, time.Now(), allowed)
 	if err != nil {
-		return err
+		return false, err
 	}
+	return result.RowsAffected() == 1, nil
+}
 
-	// Invalidate cache
-	r.invalidateCache(ctx, id)
-	return nil
+// RequeueStalledSagas republishes the original event for checkouts nobody is
+// working on: the worker stopped renewing its lease, or the event was
+// dead-lettered before any worker could claim it. The second case waits longer
+// so that ordinary consumer lag does not trigger it.
+func (r *Repository) RequeueStalledSagas(ctx context.Context) (int64, error) {
+	result, err := r.db.Exec(ctx, `
+		UPDATE outbox_events
+		SET published_at = NULL, claimed_at = NULL
+		WHERE event_type = $1
+		  AND (
+			(published_at < CURRENT_TIMESTAMP - INTERVAL '2 minutes' AND aggregate_id IN (
+				SELECT order_id FROM saga_claims
+				WHERE status NOT IN ('completed', 'compensated')
+				  AND lease_expires_at < CURRENT_TIMESTAMP
+			))
+			OR
+			(published_at < CURRENT_TIMESTAMP - INTERVAL '10 minutes' AND aggregate_id IN (
+				SELECT id FROM orders
+				WHERE status = 'pending'
+				  AND NOT EXISTS (SELECT 1 FROM saga_claims WHERE order_id = orders.id)
+			))
+		  )
+	`, events.OrderCreated)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 // List retrieves orders with filtering and pagination
@@ -394,14 +414,4 @@ func (r *Repository) GetByUserID(ctx context.Context, userID string, page, pageS
 	})
 }
 
-func (r *Repository) cacheOrder(ctx context.Context, order *Order) {
-	if r.cache != nil {
-		r.cache.Set(ctx, orderCachePrefix+order.ID, order, orderCacheTTL)
-	}
-}
-
-func (r *Repository) invalidateCache(ctx context.Context, id string) {
-	if r.cache != nil {
-		r.cache.Delete(ctx, orderCachePrefix+id)
-	}
-}
+var _ Store = (*Repository)(nil)
